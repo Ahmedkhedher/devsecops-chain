@@ -9,6 +9,7 @@ and offline: it reads manifests and never touches the network.
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field
@@ -24,12 +25,15 @@ _SKIPPED_DIRS = {
 }
 
 _REQ_LINE = re.compile(
-    r"^(?P<prefix>\s*)(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)"
+    r"^(?P<prefix>[\ufeff\s]*)(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)"
     r"(?P<extras>\[[^\]]*\])?\s*"
     r"(?P<op>==|>=|<=|~=|!=|>|<)\s*(?P<version>[A-Za-z0-9_.!+*-]+)"
     r"(?P<suffix>.*)$"
 )
 _NPM_RANGES = ("~", "^", ">=", "=", "v")
+_NPM_VERSION = re.compile(
+    r"^[vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
+)
 
 
 def normalize_package(name: str) -> str:
@@ -48,7 +52,16 @@ def _risk(f: Finding) -> float:
 
 
 def _strip_npm_range(spec: object) -> str:
-    return str(spec).strip().lstrip("".join(_NPM_RANGES)).strip()
+    value = str(spec).strip()
+    for prefix in _NPM_RANGES:
+        if value.startswith(prefix):
+            return value[len(prefix):].strip()
+    return value
+
+
+def _npm_version(spec: object) -> str:
+    value = _strip_npm_range(spec)
+    return value if _NPM_VERSION.fullmatch(value) else ""
 
 
 @dataclass
@@ -81,6 +94,24 @@ class UpgradeStep:
 
 
 @dataclass
+class ManifestEdit:
+    manifest: str
+    ecosystem: str
+    before_sha256: str
+    after_sha256: str
+    after: str
+
+    def to_dict(self) -> dict:
+        return {
+            "manifest": self.manifest,
+            "ecosystem": self.ecosystem,
+            "before_sha256": self.before_sha256,
+            "after_sha256": self.after_sha256,
+            "after": self.after,
+        }
+
+
+@dataclass
 class RemediationPlan:
     steps: list[UpgradeStep] = field(default_factory=list)
     manual: list[dict] = field(default_factory=list)
@@ -88,6 +119,7 @@ class RemediationPlan:
     risk_after: float = 0.0
     cves_total: int = 0
     patch: str = ""
+    edits: list[ManifestEdit] = field(default_factory=list)
 
     @property
     def cves_cleared(self) -> int:
@@ -99,8 +131,8 @@ class RemediationPlan:
             return 0.0
         return round(100.0 * (self.risk_before - self.risk_after) / self.risk_before, 1)
 
-    def to_dict(self) -> dict:
-        return {
+    def to_dict(self, include_edits: bool = False) -> dict:
+        payload = {
             "steps": [step.to_dict() for step in self.steps],
             "manual": self.manual,
             "summary": {
@@ -113,6 +145,9 @@ class RemediationPlan:
                 "needs_review": len(self.manual),
             },
         }
+        if include_edits:
+            payload["edits"] = [edit.to_dict() for edit in self.edits]
+        return payload
 
 
 # --- manifest discovery ----------------------------------------------------
@@ -127,6 +162,8 @@ def _walk(root: Path, pattern: re.Pattern) -> list[Path]:
         except OSError:
             continue
         for child in children:
+            if child.is_symlink():
+                continue
             if child.is_dir():
                 if child.name not in _SKIPPED_DIRS and child != root:
                     stack.append(child)
@@ -137,7 +174,7 @@ def _walk(root: Path, pattern: re.Pattern) -> list[Path]:
 
 def find_manifests(root: Path) -> list[tuple[Path, str]]:
     """Editable dependency manifests under `root` as (path, ecosystem)."""
-    if not root.is_dir():
+    if not root.is_dir() or root.is_symlink():
         return []
     python = [(path, "python")
               for path in _walk(root, re.compile(r"requirements[^/]*\.txt"))]
@@ -163,7 +200,7 @@ def _requirements_pins(text: str) -> dict[str, list[int]]:
         if not stripped or stripped.startswith(("#", "-")):
             continue
         match = _REQ_LINE.match(line)
-        if match:
+        if match and match.group("op") == "==" and "*" not in match.group("version"):
             pins.setdefault(normalize_package(match.group("name")), []).append(index)
     return pins
 
@@ -178,7 +215,9 @@ def _patch_requirements(text: str, pins: dict[str, list[int]],
         if not target:
             continue
         for index in indexes:
-            original = lines[index].rstrip("\r\n")
+            line = lines[index]
+            original = line.rstrip("\r\n")
+            ending = line[len(original):]
             match = _REQ_LINE.match(original)
             if not match or version_key(match.group("version")) >= version_key(target):
                 continue
@@ -187,7 +226,7 @@ def _patch_requirements(text: str, pins: dict[str, list[int]],
                 + target
                 + original[match.end("version"):]
             )
-            lines[index] = rebuilt + ("\n" if lines[index].endswith("\n") else "")
+            lines[index] = rebuilt + ending
     return "".join(lines)
 
 
@@ -204,12 +243,16 @@ def _patch_package_json(text: str, wanted: dict[str, str]) -> str:
             continue
         for name, spec in list(block.items()):
             target = wanted.get(normalize_package(name))
-            current = _strip_npm_range(spec)
-            if not target or version_key(current) >= version_key(target):
+            current = _npm_version(spec)
+            if not target or not current or version_key(current) >= version_key(target):
                 continue
-            prefix = next((p for p in _NPM_RANGES if str(spec).startswith(p)), "")
+            prefix = next((p for p in _NPM_RANGES if str(spec).strip().startswith(p)), "")
             block[name] = f"{prefix}{target}" if prefix else target
-    return json.dumps(data, indent=2) + ("\n" if text.endswith("\n") else "")
+    newline = "\r\n" if "\r\n" in text else "\n"
+    rendered = json.dumps(data, indent=2)
+    if newline == "\r\n":
+        rendered = rendered.replace("\n", newline)
+    return rendered + (newline if text.endswith(("\n", "\r")) else "")
 
 
 def _diff(original: str, updated: str, rel: str) -> str:
@@ -221,6 +264,10 @@ def _diff(original: str, updated: str, rel: str) -> str:
             tofile=rel,
         )
     )
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 # --- planning --------------------------------------------------------------
@@ -236,10 +283,11 @@ def build_plan(findings: list[Finding], root: Path) -> RemediationPlan:
     node_manifests: list[tuple[Path, str, str, dict]] = []
     for path, ecosystem in find_manifests(root):
         try:
-            text = path.read_text(encoding="utf-8")
+            raw = path.read_bytes()
+            if len(raw) > MAX_MANIFEST_BYTES:
+                continue
+            text = raw.decode("utf-8")
         except (OSError, UnicodeDecodeError):
-            continue
-        if len(text) > MAX_MANIFEST_BYTES:
             continue
         rel = path.relative_to(root).as_posix()
         if ecosystem == "python":
@@ -267,8 +315,9 @@ def build_plan(findings: list[Finding], root: Path) -> RemediationPlan:
                 if not isinstance(block, dict):
                     continue
                 for name, spec in block.items():
-                    if normalize_package(name) == key:
-                        hits.append((rel, "node", _strip_npm_range(spec)))
+                    current = _npm_version(spec)
+                    if normalize_package(name) == key and current:
+                        hits.append((rel, "node", current))
         return hits
 
     groups: dict[tuple[str, str, str], tuple[str, list[Finding]]] = {}
@@ -303,16 +352,25 @@ def build_plan(findings: list[Finding], root: Path) -> RemediationPlan:
     changes: dict[str, dict[str, str]] = {}
     cleared_risk = 0.0
     for (rel, ecosystem, key), (pinned, group) in sorted(groups.items()):
-        candidates = [f.fixed_version for f in group
-                      if version_key(f.fixed_version) > version_key(pinned)]
+        newer_fixes = [f.fixed_version for f in group
+                       if version_key(f.fixed_version) > version_key(pinned)]
+        candidates = newer_fixes
+        if ecosystem == "node":
+            candidates = [version for version in newer_fixes
+                          if _NPM_VERSION.fullmatch(version)]
         if not candidates:
             plan.manual.append({
                 "cve_id": ", ".join(sorted(f.cve_id for f in group)),
                 "package": group[0].package,
                 "version": pinned,
                 "severity": group[0].severity,
-                "reason": "published fix is not newer than the pinned version -- "
-                          "verify the advisory and consider dropping the dependency",
+                "reason": (
+                    "published fix is not a concrete npm semantic version -- "
+                    "verify the advisory and choose the fixed release manually"
+                    if ecosystem == "node" and newer_fixes
+                    else "published fix is not newer than the pinned version -- "
+                         "verify the advisory and consider dropping the dependency"
+                ),
             })
             continue
         to_version = max(candidates, key=version_key)
@@ -343,20 +401,27 @@ def build_plan(findings: list[Finding], root: Path) -> RemediationPlan:
     plan.steps.sort(key=lambda step: (-step.risk_cleared, step.package))
 
     patches: list[str] = []
+
+    def record_edit(rel: str, ecosystem: str, original: str, updated: str) -> None:
+        if updated == original:
+            return
+        patches.append(_diff(original, updated, rel))
+        plan.edits.append(ManifestEdit(
+            manifest=rel,
+            ecosystem=ecosystem,
+            before_sha256=_sha256(original),
+            after_sha256=_sha256(updated),
+            after=updated,
+        ))
+
     for _path, rel, text, pins in python_manifests:
         wanted = changes.get(rel)
-        if not wanted:
-            continue
-        updated = _patch_requirements(text, pins, wanted)
-        if updated != text:
-            patches.append(_diff(text, updated, rel))
+        if wanted:
+            record_edit(rel, "python", text, _patch_requirements(text, pins, wanted))
     for _path, rel, text, _data in node_manifests:
         wanted = changes.get(rel)
-        if not wanted:
-            continue
-        updated = _patch_package_json(text, wanted)
-        if updated != text:
-            patches.append(_diff(text, updated, rel))
+        if wanted:
+            record_edit(rel, "node", text, _patch_package_json(text, wanted))
     plan.patch = "".join(patches)
     return plan
 

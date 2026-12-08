@@ -71,6 +71,8 @@ class TestVexDocument(unittest.TestCase):
         self.assertEqual(doc["timestamp"], "2026-01-01T00:00:00Z")
         self.assertTrue(doc["@id"].startswith("urn:uuid:"))
         self.assertEqual(doc["version"], 1)
+        self.assertEqual(doc["author"], "void")
+        self.assertEqual(doc["tooling"], "void/0.3.0")
 
     def test_id_is_stable_for_same_findings(self):
         one = build_vex([_f(exposure="none")])["@id"]

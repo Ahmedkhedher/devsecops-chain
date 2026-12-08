@@ -1,0 +1,44 @@
+[Unit]
+Description=Refresh Void Watch Trivy vulnerability database
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=voidwatch
+Group=voidwatch
+Environment=TRIVY_CACHE_DIR=/var/cache/void-watcher/trivy
+Environment=TRIVY_DB_REPOSITORY=ghcr.io/aquasecurity/trivy-db:2
+ExecStart=/usr/bin/trivy image --download-db-only --timeout 20m
+TimeoutStartSec=25m
+UMask=0027
+CacheDirectory=void-watcher/trivy
+CacheDirectoryMode=0750
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=void-trivy-db
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
+Nice=15
+IOWeight=25
+MemoryMax=1G

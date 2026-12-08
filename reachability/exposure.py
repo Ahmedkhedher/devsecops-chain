@@ -52,6 +52,7 @@ class ExposureResult:
     entrypoint: Optional[str] = None
     path: list[str] = field(default_factory=list)
     depth: Optional[int] = None
+    graph: dict[str, object] = field(default_factory=dict)
 
     @property
     def rank(self) -> int:
@@ -66,6 +67,8 @@ class _Use:
     symbol: str          # called attribute/function, e.g. "get"
     text: str            # source-ish rendering, e.g. "requests.get"
     function: Optional[str] = None  # owning function key; None at module level
+    line: int = 0
+    column: int = 0
 
 
 @dataclass
@@ -75,6 +78,9 @@ class _Function:
     qualname: str
     file: str
     cls: Optional[str]
+    line: int = 0
+    route_path: Optional[str] = None
+    route_methods: list[str] = field(default_factory=list)
     is_cli: bool = False
     is_route: bool = False
     calls: list[ast.Call] = field(default_factory=list)
@@ -212,6 +218,34 @@ def _decorator_texts(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
     return out
 
 
+def _route_metadata(node: ast.FunctionDef | ast.AsyncFunctionDef
+                    ) -> tuple[Optional[str], list[str]]:
+    route_path = None
+    methods: list[str] = []
+    http_methods = {"get", "post", "put", "patch", "delete", "head", "options"}
+    for dec in node.decorator_list:
+        if not isinstance(dec, ast.Call):
+            continue
+        if not (_ROUTE_DECORATOR.search(ast.unparse(dec))
+                or _ROUTE_DIRECT.search(ast.unparse(dec))):
+            continue
+        path_node = dec.args[0] if dec.args else None
+        for keyword in dec.keywords:
+            if keyword.arg == "path":
+                path_node = keyword.value
+            elif keyword.arg == "methods" and isinstance(
+                    keyword.value, (ast.List, ast.Tuple, ast.Set)):
+                for item in keyword.value.elts:
+                    if isinstance(item, ast.Constant) and isinstance(item.value, str):
+                        methods.append(item.value.upper())
+        if route_path is None and isinstance(path_node, ast.Constant):
+            if isinstance(path_node.value, str):
+                route_path = path_node.value
+        if isinstance(dec.func, ast.Attribute) and dec.func.attr in http_methods:
+            methods.append(dec.func.attr.upper())
+    return route_path, sorted(set(methods))
+
+
 def _uses_for_call(call: ast.Call, mod: _Module, function: Optional[str],
                    module_aliases: dict[str, str],
                    from_aliases: dict[str, tuple[str, str]],
@@ -222,7 +256,8 @@ def _uses_for_call(call: ast.Call, mod: _Module, function: Optional[str],
         if func.id in from_aliases:
             base, imported = from_aliases[func.id]
             return _Use(module=base or imported, symbol=imported,
-                        text=func.id, function=function)
+                        text=func.id, function=function,
+                        line=call.lineno, column=call.col_offset + 1)
         return None
 
     chain = _attr_chain(func)
@@ -231,13 +266,15 @@ def _uses_for_call(call: ast.Call, mod: _Module, function: Optional[str],
     root = chain[0]
     if root in module_aliases:
         return _Use(module=module_aliases[root], symbol=chain[-1],
-                    text=ast.unparse(func), function=function)
+                    text=ast.unparse(func), function=function,
+                    line=call.lineno, column=call.col_offset + 1)
     if root in from_aliases:
         base, imported = from_aliases[root]
         # `from pkg import sub; sub.fn()` -> module pkg.sub, symbol fn.
         module = f"{base}.{imported}" if base else imported
         return _Use(module=module, symbol=chain[-1],
-                    text=ast.unparse(func), function=function)
+                    text=ast.unparse(func), function=function,
+                    line=call.lineno, column=call.col_offset + 1)
     if root in local_classes:
         return None  # local class call, resolved as a graph edge
     return None
@@ -264,9 +301,11 @@ def _collect_function(node: ast.FunctionDef | ast.AsyncFunctionDef,
                 if alias.name != "*":
                     froms[alias.asname or alias.name] = (base, alias.name)
 
+    route_path, route_methods = _route_metadata(node)
     fn = _Function(
         key=f"{mod.name}:{qualname}", module=mod.name, qualname=qualname,
-        file=mod.file, cls=cls,
+        file=mod.file, cls=cls, line=node.lineno,
+        route_path=route_path, route_methods=route_methods,
     )
     decorators = _decorator_texts(node)
     fn.is_route = any(
@@ -396,6 +435,69 @@ def _looks_like_cli(fn: _Function, mod: _Module) -> bool:
     return fn.is_cli or any(m in mod.roots for m in _CLI_MODULES)
 
 
+def _empty_graph(exposure: str) -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "analysis": "python-ast",
+        "exposure": exposure,
+        "entrypoint": None,
+        "entrypoint_id": None,
+        "depth": None,
+        "nodes": [],
+        "edges": [],
+    }
+
+
+def _graph_for_path(exposure: str, keys: tuple[str, ...], use: _Use,
+                    rel: dict[str, _Function]) -> dict[str, object]:
+    nodes: list[dict[str, object]] = []
+    edges: list[dict[str, str]] = []
+    for index, key in enumerate(keys):
+        fn = rel[key]
+        node: dict[str, object] = {
+            "id": key,
+            "kind": "entrypoint" if index == 0 else "function",
+            "label": fn.display,
+            "file": fn.file,
+            "qualname": fn.qualname,
+            "line": fn.line,
+        }
+        if index == 0:
+            node["entrypoint_type"] = exposure
+            if fn.is_route:
+                node["route_path"] = fn.route_path
+                node["http_methods"] = list(fn.route_methods)
+        nodes.append(node)
+        if index:
+            edges.append({"source": keys[index - 1], "target": key,
+                          "kind": "calls"})
+
+    sink_id = f"sink:{keys[-1]}:{use.symbol}:{use.line}:{use.column}"
+    nodes.append({
+        "id": sink_id,
+        "kind": "sink",
+        "label": f"{use.text}()",
+        "module": use.module,
+        "symbol": use.symbol,
+        "function_id": keys[-1],
+        "file": rel[keys[-1]].file,
+        "line": use.line,
+        "column": use.column,
+    })
+    edges.append({"source": keys[-1], "target": sink_id, "kind": "calls"})
+    entry = rel[keys[0]]
+    return {
+        "schema_version": 1,
+        "analysis": "python-ast",
+        "exposure": exposure,
+        "entrypoint": entry.display,
+        "entrypoint_id": entry.key,
+        "depth": len(keys) - 1,
+        "nodes": nodes,
+        "edges": edges,
+    }
+
+
 def _best_exposure(
     tainted: set[str],
     uses: dict[str, _Use],
@@ -403,7 +505,8 @@ def _best_exposure(
     graph: dict[str, set[str]],
     rel: dict[str, _Function],
 ) -> ExposureResult:
-    best: Optional[tuple[int, int, tuple[str, ...], str, str]] = None
+    best: Optional[tuple[int, int, tuple[str, ...], str, str,
+                         tuple[str, ...]]] = None
     for kind, start in entrypoints:
         parent: dict[str, Optional[str]] = {start: None}
         queue = [start]
@@ -430,28 +533,31 @@ def _best_exposure(
         if use:
             path.append(f"{use.text}()")
         rank = EXPOSURE_RANK[kind]
-        candidate = (rank, -len(keys), tuple(path), kind, keys[0])
+        candidate = (rank, -len(keys), tuple(path), kind, keys[0], tuple(keys))
         if best is None or candidate[:3] > best[:3]:
             best = candidate
 
     if best is None:
-        return ExposureResult(exposure="unlinked")
-    rank, neg_depth, path_tuple, kind, entry = best
+        result = ExposureResult(exposure="unlinked")
+        result.graph = _empty_graph(result.exposure)
+        return result
+    _, neg_depth, path_tuple, kind, entry, path_keys = best
     return ExposureResult(
         exposure=kind,
         entrypoint=rel[entry].display if entry in rel else entry,
         path=list(path_tuple),
         depth=(-neg_depth) - 1,
+        graph=_graph_for_path(kind, path_keys, uses[path_keys[-1]], rel),
     )
 
 
 def analyze_exposure(
     code_root: Path,
-    packages: Iterable[str],
-    package_symbols: Optional[dict[str, list[str]]] = None,
+    packages: Iterable[str | tuple[str, str]],
+    package_symbols: Optional[dict[str | tuple[str, str], list[str]]] = None,
     exclude: Iterable[str] = (),
-) -> dict[str, ExposureResult]:
-    """Return exposure results for every package in `packages`."""
+) -> dict[str | tuple[str, str], ExposureResult]:
+    """Return exposure results for package or ``(package, CVE)`` keys."""
     code_root = Path(code_root)
     package_symbols = package_symbols or {}
     modules: list[_Module] = []
@@ -490,21 +596,23 @@ def analyze_exposure(
                 kind = "cli" if _looks_like_cli(rel[target], mod) else "local"
                 entrypoints.append((kind, target))
 
-    results: dict[str, ExposureResult] = {}
-    for package in set(packages):
+    results: dict[str | tuple[str, str], ExposureResult] = {}
+    for key in set(packages):
+        package = key[0] if isinstance(key, tuple) else key
         candidates = import_names_for(package)
         if not (imports_by_root & candidates):
-            results[package] = ExposureResult(exposure="none")
+            results[key] = ExposureResult(exposure="none", graph=_empty_graph("none"))
             continue
 
-        wanted = set(package_symbols.get(package) or [])
+        wanted = set(package_symbols.get(key) or package_symbols.get(package) or [])
         matching = [
             u for u in all_uses
             if (u.module.split(".")[0] in candidates)
             and (not wanted or u.symbol in wanted)
         ]
         if not matching:
-            results[package] = ExposureResult(exposure="unlinked")
+            results[key] = ExposureResult(exposure="unlinked",
+                                          graph=_empty_graph("unlinked"))
             continue
 
         tainted: set[str] = set()
@@ -515,10 +623,11 @@ def analyze_exposure(
                 uses_by_fn.setdefault(use.function, use)
         if not tainted:
             # Called at import time: no entrypoint path, but not "none" either.
-            results[package] = ExposureResult(exposure="unlinked")
+            results[key] = ExposureResult(exposure="unlinked",
+                                          graph=_empty_graph("unlinked"))
             continue
 
-        results[package] = _best_exposure(
+        results[key] = _best_exposure(
             tainted, uses_by_fn, entrypoints, graph, rel
         )
     return results
@@ -533,14 +642,24 @@ def apply_exposure(
     """Set `exposure` and `exploit_path` on each finding, one parse per run."""
     if not findings:
         return findings
+    symbols = dict(package_symbols or {})
+    keys: list[str | tuple[str, str]] = []
+    for finding in findings:
+        candidates = finding.extra.get("candidate_symbols")
+        key = (finding.package, finding.cve_id) if candidates else finding.package
+        if candidates:
+            symbols[key] = candidates
+        keys.append(key)
+
     results = analyze_exposure(
-        code_root, {f.package for f in findings},
-        package_symbols=package_symbols, exclude=exclude,
+        code_root, keys, package_symbols=symbols, exclude=exclude,
     )
-    for f in findings:
-        result = results.get(f.package, ExposureResult())
+    for f, key in zip(findings, keys):
+        result = results.get(key, ExposureResult())
         f.exposure = result.exposure
         f.exploit_path = list(result.path)
+        f.extra["exploit_graph"] = result.graph
+        f.extra.pop("exposure_entrypoint", None)
         if result.entrypoint:
             f.extra["exposure_entrypoint"] = result.entrypoint
     return findings

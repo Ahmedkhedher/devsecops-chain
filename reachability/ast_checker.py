@@ -176,22 +176,23 @@ def apply_reachability(
     re-walking the tree for every finding of the same dependency.
     """
     package_symbols = package_symbols or {}
-    cache: dict[str, ReachabilityResult] = {}
+    cache: dict[tuple[str, tuple[str, ...]], ReachabilityResult] = {}
 
     for f in findings:
         pkg = f.package
-        if pkg not in cache:
-            cache[pkg] = analyze_package(
-                pkg, code_root,
-                symbols=package_symbols.get(pkg),
-                exclude=exclude,
+        wanted = f.extra.get("candidate_symbols") or package_symbols.get(pkg) or []
+        cache_key = (pkg, tuple(wanted))
+        if cache_key not in cache:
+            cache[cache_key] = analyze_package(
+                pkg, code_root, symbols=wanted, exclude=exclude,
             )
-        res = cache[pkg]
-        if package_symbols.get(pkg):
-            # Symbol-level: reachable only if a known-vulnerable symbol is used.
+        res = cache[cache_key]
+        if wanted:
+            # Symbol-level: reachable only if this finding's symbol is used.
             f.reachable = res.imported and bool(res.symbols_used)
         else:
             f.reachable = res.imported
+        f.extra["package_imported"] = res.imported
         f.extra["reachability_files"] = res.files
         if res.symbols_used:
             f.extra["reachable_symbols"] = sorted(res.symbols_used)

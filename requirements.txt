@@ -1,4 +1,4 @@
-# devsecops-chain runtime dependencies.
+# Void runtime dependencies.
 #
 # The entire pipeline (Phases 1-6) runs on the Python standard library alone --
 # HTTP via urllib, AST via ast, JSON via json. Nothing here is required.

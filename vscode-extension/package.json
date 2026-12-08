@@ -1,0 +1,155 @@
+{
+  "name": "devsecops-chain-vscode",
+  "displayName": "Void",
+  "description": "Explore interactive attack paths and source evidence, ask a grounded security assistant, and apply confirmed dependency fixes from VS Code.",
+  "version": "0.3.0",
+  "publisher": "local",
+  "private": true,
+  "preview": true,
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other",
+    "Testing"
+  ],
+  "activationEvents": [
+    "onView:devsecopsChain.sidebar",
+    "onCommand:devsecopsChain.scan",
+    "onCommand:devsecopsChain.demo",
+    "onCommand:devsecopsChain.previewFix",
+    "onCommand:devsecopsChain.applyFix",
+    "onCommand:devsecopsChain.stopServer",
+    "onCommand:devsecopsChain.selectAppRoot"
+  ],
+  "main": "./src/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Scanning, test execution, and file edits require a trusted workspace."
+    }
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "devsecopsChain",
+          "title": "Void",
+          "icon": "$(shield)"
+        }
+      ]
+    },
+    "views": {
+      "devsecopsChain": [
+        {
+          "id": "devsecopsChain.sidebar",
+          "name": "Void",
+          "type": "webview"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "devsecopsChain.scan",
+        "title": "Scan Workspace"
+      },
+      {
+        "command": "devsecopsChain.demo",
+        "title": "Run Offline Demo"
+      },
+      {
+        "command": "devsecopsChain.previewFix",
+        "title": "Preview Fixes"
+      },
+      {
+        "command": "devsecopsChain.applyFix",
+        "title": "Apply Previewed Fixes"
+      },
+      {
+        "command": "devsecopsChain.stopServer",
+        "title": "Stop Local Server"
+      },
+      {
+        "command": "devsecopsChain.selectAppRoot",
+        "title": "Select Application Folder"
+      }
+    ],
+    "configuration": {
+      "title": "Void",
+      "properties": {
+        "devsecopsChain.appRoot": {
+          "type": "string",
+          "default": "",
+          "description": "Folder containing web/server.py. Leave empty to detect the current repository automatically."
+        },
+        "devsecopsChain.pythonPath": {
+          "type": "string",
+          "default": "",
+          "description": "Python executable used to start the local server. Leave empty for py -3, python3, or python."
+        },
+        "devsecopsChain.port": {
+          "type": "integer",
+          "default": 8765,
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "Starting localhost port. The extension probes the next 24 ports and reuses an existing Void server."
+        },
+        "devsecopsChain.offline": {
+          "type": "boolean",
+          "default": false,
+          "description": "Disable online threat-intelligence enrichment."
+        },
+        "devsecopsChain.reachability": {
+          "type": "boolean",
+          "default": true,
+          "description": "Run reachability and exposure analysis."
+        },
+        "devsecopsChain.symbolLevel": {
+          "type": "boolean",
+          "default": false,
+          "description": "Use stricter Python symbol-level reachability checks."
+        },
+        "devsecopsChain.policy": {
+          "type": "boolean",
+          "default": true,
+          "description": "Evaluate the project security policy after scanning."
+        },
+        "devsecopsChain.llm": {
+          "type": "string",
+          "enum": [
+            "stub",
+            "ollama",
+            "openai"
+          ],
+          "default": "stub",
+          "description": "Explanation backend. The stub is fully offline."
+        },
+        "devsecopsChain.runTestsAfterFix": {
+          "type": "boolean",
+          "default": false,
+          "description": "Offer to run the configured post-fix test command after applying fixes."
+        },
+        "devsecopsChain.testCommand": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Executable and arguments for post-fix tests, for example [\"py\", \"-m\", \"unittest\", \"discover\", \"-s\", \"tests\"]. No shell is used."
+        },
+        "devsecopsChain.rescanAfterFix": {
+          "type": "boolean",
+          "default": true,
+          "description": "Rescan after fixes are applied and optional tests pass."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "package": "vsce package"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "^3.6.0"
+  }
+}

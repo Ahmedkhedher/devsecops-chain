@@ -1,0 +1,57 @@
+#!/bin/sh
+set -eu
+
+root=${VOID_WATCH_ROOT:-/srv/void/projects}
+interval=${VOID_WATCH_INTERVAL:-120}
+policy=${VOID_WATCH_POLICY:-}
+notify=${VOID_WATCH_NOTIFY:-console}
+max_files=${VOID_WATCH_MAX_FILES:-100000}
+online=${VOID_WATCH_ONLINE:-0}
+symbol_level=${VOID_WATCH_SYMBOL_LEVEL:-0}
+trivy_bin=${VOID_WATCH_TRIVY_BIN:-/usr/bin/trivy}
+
+case "$root" in
+  /*) ;;
+  *) printf '%s\n' 'VOID_WATCH_ROOT must be an absolute path' >&2; exit 2 ;;
+esac
+case "$notify" in
+  console|auto|none) ;;
+  *) printf '%s\n' 'VOID_WATCH_NOTIFY must be console, auto, or none' >&2; exit 2 ;;
+esac
+case "$online" in 0|1) ;; *) exit 2 ;; esac
+case "$symbol_level" in 0|1) ;; *) exit 2 ;; esac
+case "$max_files" in
+  ''|*[!0-9]*) printf '%s\n' 'VOID_WATCH_MAX_FILES must be a positive integer' >&2; exit 2 ;;
+esac
+[ "$max_files" -ge 1 ] || exit 2
+[ -d "$root" ] || { printf 'watch folder not found: %s\n' "$root" >&2; exit 2; }
+if [ -n "$policy" ]; then
+  case "$policy" in
+    /*) ;;
+    *) printf '%s\n' 'VOID_WATCH_POLICY must be an absolute path' >&2; exit 2 ;;
+  esac
+  [ -r "$policy" ] || { printf 'policy not readable: %s\n' "$policy" >&2; exit 2; }
+fi
+
+export TRIVY_CACHE_DIR=${TRIVY_CACHE_DIR:-/var/cache/void-watcher/trivy}
+export TRIVY_DB_REPOSITORY=${TRIVY_DB_REPOSITORY:-ghcr.io/aquasecurity/trivy-db:2}
+
+set -- "$root" \
+  --interval "$interval" \
+  --trivy-bin "$trivy_bin" \
+  --state /var/lib/void-watcher/state.json \
+  --history /var/lib/void-watcher/history.db \
+  --notify "$notify" \
+  --max-files "$max_files"
+if [ -n "$policy" ]; then
+  set -- "$@" --policy "$policy"
+fi
+if [ "$online" = 1 ]; then
+  set -- "$@" --online
+fi
+if [ "$symbol_level" = 1 ]; then
+  set -- "$@" --symbol-level
+fi
+
+cd /opt/devsecops-chain
+exec /opt/devsecops-chain/.venv/bin/python -m continuous.watcher "$@"

@@ -1,11 +1,11 @@
-"""Desktop interface for devsecops-chain (tkinter).
+"""Desktop interface for Void (tkinter).
 
 Pick a project folder, click Scan, see the risk-ranked vulnerabilities in a
 table with explanations. Reuses the exact same pipeline modules the CLI/CI use
 (scanner -> prioritization -> reachability -> explanation) -- the GUI is just a
 front door, so results are identical.
 
-Run from the devsecops-chain directory:
+Run from the project directory:
     py gui/app.py
 """
 
@@ -21,7 +21,7 @@ from tkinter import (
     Tk, ttk, Text, StringVar, BooleanVar, IntVar, Toplevel, filedialog, messagebox,
 )
 
-# Make the project root importable (this file lives in devsecops-chain/gui/).
+# Make the project root importable (this file lives in gui/).
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
@@ -56,11 +56,12 @@ class ScanApp:
         self._scan_started = 0.0
         self._scanning = False
 
-        root.title("devsecops-chain — Security Scanner")
+        root.title("Void — Security Scanner")
         root.geometry("1140x680")
 
         self.folder_var = StringVar()
         self.reach_var = BooleanVar(value=True)
+        self.symbol_var = BooleanVar(value=False)
         self.enrich_var = BooleanVar(value=False)   # network EPSS/KEV/NVD
         self.llm_var = StringVar(value="stub")
         self.top_var = IntVar(value=0)              # 0 = all
@@ -85,6 +86,8 @@ class ScanApp:
         opts.pack(fill="x", **pad)
         ttk.Checkbutton(opts, text="Reachability (check .py usage)",
                         variable=self.reach_var).pack(side="left")
+        ttk.Checkbutton(opts, text="Symbol-level (stricter)",
+                        variable=self.symbol_var).pack(side="left", padx=12)
         ttk.Checkbutton(opts, text="Live network enrichment (EPSS + KEV + NVD)",
                         variable=self.enrich_var).pack(side="left", padx=12)
         ttk.Label(opts, text="Explanations:").pack(side="left")
@@ -229,6 +232,7 @@ class ScanApp:
             folder=folder,
             online=self.enrich_var.get(),
             reach=self.reach_var.get(),
+            symbol_level=self.symbol_var.get(),
             llm=self.llm_var.get(),
             top=self.top_var.get(),
         )
@@ -385,7 +389,7 @@ def _num(x) -> str:
 
 
 def make_options(folder: Path, online: bool, reach: bool,
-                 llm: str, top: int) -> PipelineOptions:
+                 llm: str, top: int, symbol_level: bool = False) -> PipelineOptions:
     """Translate the GUI toggles into pipeline options.
 
     Kept as a pure function (no tkinter) so the mapping is unit-testable:
@@ -403,6 +407,7 @@ def make_options(folder: Path, online: bool, reach: bool,
         llm=llm,
         code_root=Path(folder) if reach else None,
         top=top or None,
+        symbol_level=symbol_level and reach,
     )
 
 
@@ -437,6 +442,10 @@ def render_detail(f) -> str:
         f"Used in code: {_yes_no(f.reachable)}",
         f"Exposure:     {f.exposure or '—'}",
     ]
+    if (f.extra or {}).get("candidate_symbols"):
+        lines.append("Vulnerable symbols: " + ", ".join(f.extra["candidate_symbols"]))
+    if (f.extra or {}).get("reachable_symbols"):
+        lines.append("Called symbols:     " + ", ".join(f.extra["reachable_symbols"]))
     if f.exploit_path:
         lines.append("Exploit path: " + " → ".join(f.exploit_path))
     if f.title:

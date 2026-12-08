@@ -26,8 +26,54 @@
   let sortCol = "rank";
   let sortDir = "asc";
   let currentDrawerIndex = -1;
+  let drawerReturnFocus = null;
   let viewMode = "cards";
   let activeDrawerTab = "ai";
+
+  const phaseScreens = {
+    landing: $("landing-screen"),
+    setup: $("setup-screen"),
+    scanning: $("progress"),
+    report: $("report-screen"),
+  };
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  function setPhase(phase) {
+    document.body.dataset.phase = phase;
+    Object.entries(phaseScreens).forEach(([name, screen]) => {
+      if (!screen) return;
+      const active = name === phase;
+      screen.hidden = !active;
+      screen.classList.toggle("is-active", active);
+    });
+    $("doctor-top-btn").hidden = phase === "scanning" || phase === "report";
+    if (phase === "landing") {
+      $("landing-title")?.focus({ preventScroll: true });
+    } else if (phase === "setup") {
+      $("setup-title")?.focus({ preventScroll: true });
+    } else if (phase === "scanning") {
+      $("scanning-title")?.focus({ preventScroll: true });
+    } else if (phase === "report") {
+      window.scrollTo({ top: 0, behavior: "auto" });
+      requestAnimationFrame(() => $("report-title").focus({ preventScroll: true }));
+    }
+  }
+
+  function showSetup() {
+    stopPolling();
+    setRunning(false);
+    clearError();
+    activeStatFilter = "";
+    $("filter").value = "";
+    $("severity-filter").value = "";
+    qsa(".stat.clickable").forEach((card) => {
+      card.classList.remove("active");
+      card.setAttribute("aria-pressed", "false");
+    });
+    setPhase("setup");
+    window.scrollTo({ top: 0, behavior: "auto" });
+    $("scan-btn").focus({ preventScroll: true });
+  }
 
   function showToast(message, type = "info") {
     const container = $("toast-container");
@@ -107,17 +153,29 @@
     return qs('input[name="mode"]:checked').value;
   }
 
+  function scanButtonLabel() {
+    const mode = currentMode();
+    if (mode === "demo") return "Confirm & run demo scan";
+    if (mode === "github") return "Confirm & scan GitHub repository";
+    return "Confirm & scan folder";
+  }
+
   function syncMode() {
-    const demo = currentMode() === "demo";
-    $("path").disabled = demo;
-    $("browse-btn").disabled = demo;
-    $("scan-btn-label").textContent = demo ? "Run demo scan" : "Scan folder";
+    const mode = currentMode();
+    const demo = mode === "demo";
+    $("path").disabled = mode !== "live";
+    $("browse-btn").disabled = mode !== "live";
+    $("path-field").classList.toggle("hidden", mode !== "live");
+    $("repository-field").classList.toggle("hidden", mode !== "github");
+    $("scan-btn-label").textContent = scanButtonLabel();
     $("path-note").textContent = demo
       ? "The demo scans the bundled testproject against the shipped Trivy report."
       : "Trivy scans the folder's dependency manifests. The first run downloads its vulnerability database.";
     $("form-hint").textContent = demo
       ? "Demo data is bundled — Trivy and enrichment are skipped. Your selected LLM still runs."
-      : "Live scans call Trivy, EPSS, CISA KEV, and NVD.";
+      : mode === "github"
+        ? "GitHub mode clones the default branch temporarily. Repository contents are not uploaded."
+        : "Live scans call Trivy, EPSS, CISA KEV, and NVD.";
     savePrefs();
   }
 
@@ -126,8 +184,10 @@
     const prefs = {
       mode: currentMode(),
       path: $("path").value,
+      repository: $("repository").value,
       offline: $("offline").checked,
       reachability: $("reachability").checked,
+      symbol_level: $("symbol-level").checked,
       policy: $("policy").checked,
       llm: $("llm").value,
       ollama_model: $("ollama-model").value,
@@ -139,12 +199,13 @@
     let prefs;
     try { prefs = JSON.parse(localStorage.getItem(PREFS_KEY) || "null"); } catch (_) { return; }
     if (!prefs || typeof prefs !== "object") return;
-    if (prefs.mode === "live" || prefs.mode === "demo") {
+    if (["live", "demo", "github"].includes(prefs.mode)) {
       qs(`input[name="mode"][value="${prefs.mode}"]`).checked = true;
     }
     if (typeof prefs.path === "string") $("path").value = prefs.path;
-    for (const id of ["offline", "reachability", "policy"]) {
-      if (typeof prefs[id] === "boolean") $(id).checked = prefs[id];
+    if (typeof prefs.repository === "string") $("repository").value = prefs.repository;
+    for (const id of ["offline", "reachability", "symbol_level", "policy"]) {
+      if (typeof prefs[id] === "boolean") $(id.replace("_", "-")).checked = prefs[id];
     }
     if (["stub", "ollama", "openai"].includes(prefs.llm)) $("llm").value = prefs.llm;
     if (typeof prefs.ollama_model === "string") $("ollama-model").dataset.saved = prefs.ollama_model;
@@ -153,7 +214,11 @@
   function syncModelField() {
     const useOllama = $("llm").value === "ollama";
     $("model-label").classList.toggle("hidden", !useOllama);
-    if (useOllama) populateModels(doctor ? (doctor.ollama.models || []) : []);
+    if (useOllama && !doctor) {
+      loadDoctor();
+    } else if (useOllama) {
+      populateModels(doctor.ollama.models || []);
+    }
     savePrefs();
   }
 
@@ -170,10 +235,37 @@
 
   function setRunning(running) {
     $("scan-btn").disabled = running;
-    $("scan-btn-label").textContent = running
-      ? "Scanning…"
-      : (currentMode() === "demo" ? "Run demo scan" : "Scan folder");
+    $("scan-btn-label").textContent = running ? "Scanning…" : scanButtonLabel();
     $("scan-form").setAttribute("aria-busy", running ? "true" : "false");
+    $("progress").setAttribute("aria-busy", running ? "true" : "false");
+  }
+
+  function setRingProgress(pct) {
+    const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+    const ring = $("scan-ring-value");
+    if (ring) {
+      ring.style.strokeDashoffset = String(100 - clamped);
+    }
+    const pctEl = $("progress-pct");
+    if (pctEl) {
+      pctEl.textContent = `${Math.round(clamped)}%`;
+    }
+  }
+
+  function estimateProgress(current) {
+    if (current.status === "done") return 100;
+    const text = String(current.stage || "").toLowerCase();
+    const count = (current.stages || []).length;
+    if (text.includes("complete")) return 100;
+    if (text.includes("remediation") || text.includes("plan")) return 92;
+    if (text.includes("history") || text.includes("delta")) return 84;
+    if (text.includes("policy") || text.includes("gate")) return 76;
+    if (text.includes("explain")) return 64;
+    if (text.includes("exploit") || text.includes("call graph")) return 52;
+    if (text.includes("reachability") || text.includes("symbol")) return 40;
+    if (text.includes("enrich") || text.includes("epss") || text.includes("kev")) return 28;
+    if (text.includes("clon") || text.includes("trivy") || text.includes("scan")) return 18;
+    return Math.min(88, Math.max(8, count * 12));
   }
 
   function resetOutput() {
@@ -184,15 +276,12 @@
     $("remediation").classList.add("hidden");
     $("results").classList.add("hidden");
     $("empty").classList.add("hidden");
-    $("progress").classList.remove("hidden");
+    $("progress").classList.remove("is-complete");
     $("stage").textContent = "Starting";
     $("timer").textContent = "0.0s";
     $("stage-log").innerHTML = "";
-  }
-
-  function hideWalkthrough() {
-    const ribbon = $("walkthrough");
-    if (ribbon) ribbon.classList.add("hidden");
+    setRingProgress(6);
+    setPhase("scanning");
   }
 
   // --- environment readiness ------------------------------------------
@@ -211,12 +300,13 @@
       panel.classList.remove("hidden");
     } finally {
       button.disabled = false;
-      button.textContent = "Re-check";
+      button.textContent = doctor ? "Re-check environment" : "Check environment";
     }
   }
 
   const READY_LABELS = {
     trivy: ["Trivy scanner", "Live scans"],
+    git: ["Git", "GitHub repository scans"],
     ollama: ["Ollama", "Local explanations"],
     openai: ["OpenAI-compatible", "Hosted explanations"],
     policy: ["Policy file", "Merge gate"],
@@ -225,12 +315,13 @@
   function renderReadiness(report) {
     const panel = $("readiness");
     const stamp = localStamp(report.generated_at);
-    const rows = ["trivy", "ollama", "openai", "policy"].map((key) => {
+    const rows = ["trivy", "git", "ollama", "openai", "policy"].map((key) => {
       const entry = report[key] || {};
       const status = entry.status || "missing";
       const hint = entry.hint ? `<p>${esc(entry.hint)}</p>` : "";
       return `<li class="ready ${status}">
         <span class="ready-dot" aria-hidden="true"></span>
+        <span class="sr-only">Status: ${esc(status)}</span>
         <div><b>${esc(READY_LABELS[key][0])}</b>
           <span class="ready-detail">${esc(entry.detail || "unknown")}</span>${hint}</div>
       </li>`;
@@ -253,6 +344,7 @@
     const labels = {
       demo: "demo ready",
       live_scan: "live scan ready",
+      github_scan: "GitHub scan ready",
       ollama_explanations: "ollama ready",
       policy_gate: "policy gate armed",
     };
@@ -270,7 +362,7 @@
 
     if (plan.error) {
       panel.innerHTML = `
-        <div><p class="eyebrow">Remediation autopilot</p><h2>No plan</h2>
+        <div><p class="eyebrow">Remediation plan</p><h2>No plan</h2>
           <p class="muted small">${esc(plan.error)}</p></div>`;
       return;
     }
@@ -280,7 +372,7 @@
     const manual = plan.manual || [];
     let body = `
       <div class="gate-head">
-        <div><p class="eyebrow">Remediation autopilot</p>
+        <div><p class="eyebrow">Remediation plan</p>
           <h2>${Number(summary.upgrades || 0)} upgrade(s) clear ${Number(summary.cves_cleared || 0)
             } of ${Number(summary.cves_total || 0)} CVE(s)</h2></div>
         <span class="gate-badge pass">priority mass down ${num(summary.reduction_pct, 1)}%</span>
@@ -353,10 +445,16 @@
     event.preventDefault();
     clearError();
 
-    const demo = currentMode() === "demo";
+    const mode = currentMode();
+    const demo = mode === "demo";
     const path = $("path").value.trim();
-    if (!demo && !path) {
+    const repository = $("repository").value.trim();
+    if (mode === "live" && !path) {
       showError("Choose a project folder first — or run the demo fixture.");
+      return;
+    }
+    if (mode === "github" && !repository) {
+      showError("Enter a GitHub repository URL first.");
       return;
     }
 
@@ -369,8 +467,10 @@
         body: JSON.stringify({
           demo,
           path,
+          repository: mode === "github" ? repository : "",
           offline: $("offline").checked,
           reachability: $("reachability").checked,
+          symbol_level: $("symbol-level").checked,
           policy: $("policy").checked,
           llm: $("llm").value,
           ollama_model: $("ollama-model").value,
@@ -379,8 +479,9 @@
       startPolling();
     } catch (error) {
       setRunning(false);
-      $("progress").classList.add("hidden");
+      setPhase("setup");
       showError(error.message);
+      $("scan-btn").focus({ preventScroll: true });
     }
   }
 
@@ -406,44 +507,55 @@
       if (job.status === "done") {
         stopPolling();
         setRunning(false);
+        setRingProgress(100);
+        $("stage").textContent = "Scan complete";
+        $("progress").classList.add("is-complete");
+        if (!reducedMotion) {
+          await new Promise((resolve) => setTimeout(resolve, 650));
+        }
         renderResults(job);
         const count = job.findings?.length || 0;
         showToast(`Scan complete: ${count} finding${count === 1 ? "" : "s"} analyzed`, "ok");
       } else if (job.status === "error") {
         stopPolling();
         setRunning(false);
-        $("progress").classList.add("hidden");
+        setPhase("setup");
         showError(job.error || "The scan failed.");
         showToast("Scan failed", "error");
       }
     } catch (error) {
       stopPolling();
       setRunning(false);
+      setPhase("setup");
       showError(`Lost connection to the local server. ${error.message}`);
     }
   }
 
   function renderProgress(current) {
-    $("progress").classList.remove("hidden");
+    if (current.status === "running" && document.body.dataset.phase !== "scanning") {
+      setPhase("scanning");
+    }
     $("stage").textContent = current.stage || "Working";
     $("timer").textContent = `${num(current.elapsed)}s`;
+    setRingProgress(estimateProgress(current));
 
-    const stages = (current.stages || []).slice(-8);
+    const stages = (current.stages || []).slice(-5);
     const log = $("stage-log");
     log.innerHTML = "";
-    for (const stage of stages) {
+    stages.forEach((stage, idx) => {
       const item = document.createElement("li");
+      const isLast = idx === stages.length - 1 && current.status !== "done";
+      item.className = isLast ? "is-active" : "is-done";
       item.textContent = stage;
       log.appendChild(item);
-    }
+    });
   }
 
   // --- results --------------------------------------------------------
   function renderResults(current) {
-    $("progress").classList.add("hidden");
     $("summary").classList.remove("hidden");
     $("results").classList.remove("hidden");
-    hideWalkthrough();
+    setPhase("report");
 
     const findings = current.findings || [];
     const total = Number(current.total ?? findings.length);
@@ -458,21 +570,35 @@
     $("stat-exposed").textContent = exposed;
     $("stat-unused").textContent = unused;
     $("results-title").textContent = `${total} finding(s) · ${num(current.elapsed)}s`;
+    $("results-target").textContent = current.read_only
+      ? `${current.target} · read-only repository scan`
+      : current.target || "";
 
     qsa(".stat.clickable").forEach((card) => {
-      card.classList.toggle("active", card.dataset.filter === activeStatFilter && activeStatFilter !== "");
+      const selected = card.dataset.filter === activeStatFilter;
+      card.classList.toggle("active", selected && activeStatFilter !== "");
+      card.setAttribute("aria-pressed", selected ? "true" : "false");
     });
 
     renderGate(current.gate);
     renderDelta(current.delta);
-    renderRemediation(current.remediation);
+    if (current.read_only) {
+      $("remediation").innerHTML = `
+        <div class="gate-head">
+          <div><p class="eyebrow">Read-only repository scan</p><h2>Remediation plan unavailable</h2></div>
+        </div>
+        <p class="muted small">Void does not edit or generate workspace edits from a temporary GitHub checkout. Clone the repository locally to review and apply fixes.</p>`;
+      $("remediation").classList.remove("hidden");
+    } else {
+      renderRemediation(current.remediation);
+    }
     renderCards();
     renderTable();
     applyFilters();
 
     qsa("[data-export]").forEach((button) => { button.disabled = false; });
     $("policy-export").disabled = !current.gate;
-    const planned = current.remediation && !current.remediation.error;
+    const planned = !current.read_only && current.remediation && !current.remediation.error;
     $("plan-export").disabled = !planned;
     $("patch-export").disabled = !(planned && current.remediation.has_patch);
   }
@@ -657,6 +783,8 @@
     viewMode = mode;
     $("view-cards-btn").classList.toggle("active", mode === "cards");
     $("view-table-btn").classList.toggle("active", mode === "table");
+    $("view-cards-btn").setAttribute("aria-pressed", mode === "cards" ? "true" : "false");
+    $("view-table-btn").setAttribute("aria-pressed", mode === "table" ? "true" : "false");
     applyFilters();
   }
 
@@ -675,7 +803,6 @@
       const unreachable = finding.reachable === false;
       card.className = `finding-card ${reachable ? "reachable-card" : unreachable ? "unreachable-card" : ""}`;
       card.dataset.idx = String(originalIndex);
-      card.tabIndex = 0;
 
       const score = Number(finding.priority_score) || 0;
       const pct = Math.max(3, Math.min(100, (score / maxPriority) * 100));
@@ -691,13 +818,19 @@
           const cls = isEntry ? "entry" : isSink ? "sink" : "";
           return `<span class="path-step-badge ${cls}">${esc(step)}</span>`;
         }).join('<span class="path-arrow-sep">➔</span>');
-        pathHtml = `<div class="card-path-chain">
-          <span style="font-size:10.5px;font-weight:700;color:var(--text-3);text-transform:uppercase;letter-spacing:0.06em;margin-right:4px;">Call Path:</span>
-          ${steps}
+        pathHtml = `<div class="card-path-area">
+          <div class="card-path-chain">
+            <span style="font-size:10.5px;font-weight:700;color:var(--text-3);text-transform:uppercase;letter-spacing:0.06em;margin-right:4px;">Call Path:</span>
+            ${steps}
+          </div>
+          <button type="button" class="ghost tiny graph-open-btn" data-open-path="${originalIndex}">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="18" r="3"/><path d="M8 8l8 8M15 5h4v4M5 15v4h4"/></svg>
+            View interactive graph
+          </button>
         </div>`;
       }
 
-      // Format Claude AI explanation
+      // Format generated assessment
       let explanationHtml = "";
       if (finding.explanation) {
         const groundedBadge = finding.grounded === true
@@ -711,11 +844,11 @@
 
         const threatBanner = reachable
           ? `<div class="ai-threat-banner active-threat">
-              <span>⚡ Active Attack Surface:</span> Imported &amp; reachable via <code>${esc(extra.exposure_entrypoint || "entrypoint")}</code>.
+              <span>Reachable code:</span> imported and reachable via <code>${esc(extra.exposure_entrypoint || "entrypoint")}</code>.
              </div>`
           : unreachable
           ? `<div class="ai-threat-banner harmless-threat">
-              <span>🛡️ Safe Noise:</span> Not imported or executed in codebase.
+              <span>No observed execution path:</span> not imported or executed in the scanned codebase.
              </div>`
           : '';
 
@@ -724,7 +857,7 @@
             <div class="ai-verdict-header">
               <span class="ai-author-tag">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>
-                Claude AI Assessment
+                AI assessment
               </span>
               <div class="ai-badges-group">
                 ${groundedBadge}
@@ -775,7 +908,7 @@
               Copy Upgrade
             </button>` : ''}
             <button type="button" class="primary tiny inspect-btn" data-idx="${originalIndex}">
-              Full Dossier →
+              View details →
             </button>
           </div>
         </div>
@@ -799,6 +932,7 @@
       const col = th.dataset.sort;
       th.classList.toggle("asc", sortCol === col && sortDir === "asc");
       th.classList.toggle("desc", sortCol === col && sortDir === "desc");
+      th.setAttribute("aria-sort", sortCol === col ? (sortDir === "asc" ? "ascending" : "descending") : "none");
       const arrow = th.querySelector(".sort-arrow");
       if (arrow) {
         arrow.textContent = sortCol === col ? (sortDir === "asc" ? "▲" : "▼") : "↕";
@@ -815,9 +949,9 @@
       const pct = Math.max(3, Math.min(100, (score / maxPriority) * 100));
 
       const reachPill = finding.reachable === true
-        ? '<span class="sig exposure" style="margin-right:4px;">⚡ reachable</span>'
+        ? '<span class="sig exposure" style="margin-right:4px;">reachable</span>'
         : finding.reachable === false
-        ? '<span class="sig unused" style="margin-right:4px;">🛡️ unused</span>'
+        ? '<span class="sig unused" style="margin-right:4px;">no observed path</span>'
         : '';
 
       row.innerHTML = `
@@ -837,6 +971,7 @@
 
   function signalsFor(finding) {
     const signals = [];
+    const extra = finding.extra || {};
     if (finding.kev_listed) signals.push('<span class="sig kev">KEV</span>');
     if (finding.known_ransomware) signals.push('<span class="sig ransom">ransomware</span>');
     if (finding.kev_due_date) signals.push(`<span class="sig due">due ${esc(finding.kev_due_date)}</span>`);
@@ -849,6 +984,12 @@
       signals.push('<span class="sig">imported</span>');
     }
     if (finding.grounded === false) signals.push('<span class="sig warn">ungrounded</span>');
+    if ((extra.candidate_symbols || []).length) {
+      signals.push('<span class="sig epss">symbol-checked</span>');
+    }
+    if ((extra.reachable_symbols || []).length) {
+      signals.push(`<span class="sig exposure">used:${esc(extra.reachable_symbols.slice(0, 2).join(","))}</span>`);
+    }
     return signals.join(" ") || '<span class="muted">—</span>';
   }
 
@@ -914,10 +1055,33 @@
   }
 
   // --- detail drawer --------------------------------------------------
+  function syncDrawerTabs() {
+    qsa(".drawer-tab").forEach((tab) => {
+      const selected = tab.dataset.tab === activeDrawerTab;
+      tab.classList.toggle("active", selected);
+      tab.setAttribute("aria-selected", selected ? "true" : "false");
+      tab.tabIndex = selected ? 0 : -1;
+    });
+    $("drawer-body").setAttribute("aria-labelledby", `drawer-tab-${activeDrawerTab}`);
+  }
+
+  function selectDrawerTab(name, focusTab = false) {
+    activeDrawerTab = name;
+    syncDrawerTabs();
+    if (currentDrawerIndex >= 0 && job && job.findings[currentDrawerIndex]) {
+      renderDrawerContent(job.findings[currentDrawerIndex]);
+    }
+    if (focusTab) $(`drawer-tab-${activeDrawerTab}`).focus();
+  }
+
   function openDrawer(index) {
     if (!job || !job.findings) return;
     const finding = job.findings[index];
     if (!finding) return;
+    const drawer = $("drawer");
+    if (!drawer.classList.contains("open")) {
+      drawerReturnFocus = document.activeElement;
+    }
     currentDrawerIndex = index;
 
     $("drawer-prev").disabled = currentDrawerIndex <= 0;
@@ -926,17 +1090,291 @@
     $("drawer-severity").textContent = `${finding.severity || "UNKNOWN"} · CVSS ${num(finding.cvss)}`;
     $("drawer-cve").textContent = finding.cve_id;
 
-    qsa(".drawer-tab").forEach(tab => {
-      tab.classList.toggle("active", tab.dataset.tab === activeDrawerTab);
-      tab.setAttribute("aria-selected", tab.dataset.tab === activeDrawerTab ? "true" : "false");
-    });
-
+    syncDrawerTabs();
     renderDrawerContent(finding);
 
-    $("drawer").classList.add("open");
-    $("drawer").setAttribute("aria-hidden", "false");
+    drawer.classList.add("open");
+    drawer.setAttribute("aria-hidden", "false");
+    document.body.classList.add("drawer-open");
     $("scrim").classList.remove("hidden");
     $("drawer-close").focus();
+  }
+
+  function svgElement(tag, attrs, text) {
+    const element = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    Object.entries(attrs || {}).forEach(([name, value]) => {
+      element.setAttribute(name, String(value));
+    });
+    if (text !== undefined) element.textContent = String(text);
+    return element;
+  }
+
+  function graphLabelLines(label) {
+    const value = String(label || "unknown");
+    const max = 22;
+    if (value.length <= max) return [value];
+    let cut = Math.max(value.lastIndexOf(":", max), value.lastIndexOf(".", max),
+                       value.lastIndexOf("/", max));
+    if (cut < max * 0.55) cut = max;
+    const first = value.slice(0, cut).trim();
+    const rest = value.slice(cut).replace(/^[:./]+/, "").trim();
+    return [first, rest.length > max ? `${rest.slice(0, max - 1)}…` : rest]
+      .filter(Boolean);
+  }
+
+  function initAttackGraph(graph, cveId) {
+    const root = $("attack-graph");
+    if (!root || !graph || !Array.isArray(graph.nodes)) return;
+    const nodes = graph.nodes.filter((node) => node && typeof node.id === "string");
+    if (!nodes.length) return;
+    const nodeById = new Map(nodes.map((node) => [node.id, node]));
+    const edges = (Array.isArray(graph.edges) ? graph.edges : []).filter((edge) =>
+      edge && nodeById.has(edge.source) && nodeById.has(edge.target));
+
+    const width = 360;
+    const nodeWidth = 158;
+    const nodeHeight = 76;
+    const stepY = 104;
+    const startY = 22;
+    const graphHeight = Math.max(252, startY + (nodes.length - 1) * stepY + nodeHeight + 22);
+    const svg = root.querySelector(".attack-graph-svg");
+    svg.setAttribute("viewBox", `0 0 ${width} ${graphHeight}`);
+    svg.setAttribute("height", String(graphHeight));
+    svg.style.height = `${Math.min(graphHeight, 400)}px`;
+
+    const defs = svgElement("defs");
+    const marker = svgElement("marker", {
+      id: "attack-arrow", viewBox: "0 0 10 10", refX: 9, refY: 5,
+      markerWidth: 6, markerHeight: 6, orient: "auto-start-reverse",
+    });
+    marker.appendChild(svgElement("path", {
+      d: "M 0 0 L 10 5 L 0 10 z", fill: "currentColor",
+    }));
+    defs.appendChild(marker);
+    svg.appendChild(defs);
+
+    const camera = svgElement("g", { class: "graph-camera" });
+    const edgeLayer = svgElement("g", { class: "graph-edges" });
+    const nodeLayer = svgElement("g", { class: "graph-nodes" });
+    camera.append(edgeLayer, nodeLayer);
+    svg.appendChild(camera);
+
+    const positions = new Map();
+    const groups = new Map();
+    const kindLabels = { entrypoint: "Entrypoint", function: "Function", sink: "Vulnerable sink" };
+    nodes.forEach((node, index) => {
+      const x = index % 2 === 0 ? 16 : 186;
+      const y = startY + index * stepY;
+      positions.set(node.id, { x, y });
+      const kind = kindLabels[node.kind] ? node.kind : "function";
+      const group = svgElement("g", {
+        class: `graph-node graph-node-${kind}`,
+        "data-node-id": node.id,
+        role: "button",
+        tabindex: 0,
+        "aria-pressed": "false",
+        "aria-label": `${kindLabels[kind]}: ${node.label || node.id}`,
+      });
+      group.appendChild(svgElement("rect", {
+        class: "node-box", x, y, width: nodeWidth, height: nodeHeight, rx: 12,
+      }));
+      group.appendChild(svgElement("circle", {
+        class: "node-icon-bg", cx: x + 22, cy: y + 26, r: 12,
+      }));
+      group.appendChild(svgElement("text", {
+        class: "node-icon", x: x + 22, y: y + 30, "text-anchor": "middle",
+      }, kind === "entrypoint" ? "E" : kind === "sink" ? "S" : "F"));
+      group.appendChild(svgElement("text", {
+        class: "node-kind", x: x + 42, y: y + 20,
+      }, kindLabels[kind].toUpperCase()));
+      const label = svgElement("text", { class: "node-label", x: x + 42, y: y + 42 });
+      graphLabelLines(node.label).slice(0, 2).forEach((line, lineIndex) => {
+        label.appendChild(svgElement("tspan", {
+          x: x + 42, dy: lineIndex === 0 ? 0 : 15,
+        }, line));
+      });
+      group.appendChild(label);
+      const title = svgElement("title");
+      const location = node.line ? `${node.file || ""}:${node.line}` : node.file;
+      title.textContent = `${node.label || node.id}${location ? ` (${location})` : ""}`;
+      group.appendChild(title);
+      groups.set(node.id, group);
+      nodeLayer.appendChild(group);
+    });
+
+    edges.forEach((edge) => {
+      const source = positions.get(edge.source);
+      const target = positions.get(edge.target);
+      const sourceCenter = source.x + nodeWidth / 2;
+      const targetCenter = target.x + nodeWidth / 2;
+      const startX = targetCenter > sourceCenter ? source.x + nodeWidth : source.x;
+      const endX = targetCenter > sourceCenter ? target.x : target.x + nodeWidth;
+      const startYEdge = source.y + nodeHeight / 2;
+      const endY = target.y + nodeHeight / 2;
+      const middleX = (startX + endX) / 2;
+      const path = svgElement("path", {
+        class: `graph-edge ${nodeById.get(edge.target).kind === "sink" ? "sink-edge" : ""}`,
+        d: `M ${startX} ${startYEdge} C ${middleX} ${startYEdge}, ${middleX} ${endY}, ${endX} ${endY}`,
+        "marker-end": "url(#attack-arrow)",
+      });
+      const title = svgElement("title");
+      title.textContent = `${nodeById.get(edge.source).label} calls ${nodeById.get(edge.target).label}`;
+      path.appendChild(title);
+      edgeLayer.appendChild(path);
+    });
+
+    const details = root.querySelector(".attack-graph-detail");
+    const zoomReadout = root.querySelector(".graph-zoom-readout");
+    let scale = 1;
+    let panX = 0;
+    let panY = 0;
+    let selectedId = nodes[0].id;
+
+    function updateCamera() {
+      camera.setAttribute("transform", `translate(${panX} ${panY}) scale(${scale})`);
+      zoomReadout.textContent = `${Math.round(scale * 100)}%`;
+    }
+
+    function zoomAt(nextScale, centerX = width / 2, centerY = graphHeight / 2) {
+      const clamped = Math.max(0.6, Math.min(2.4, nextScale));
+      const ratio = clamped / scale;
+      panX = centerX - (centerX - panX) * ratio;
+      panY = centerY - (centerY - panY) * ratio;
+      scale = clamped;
+      updateCamera();
+    }
+
+    function addDetail(label, value, mono) {
+      if (value === undefined || value === null || value === "") return;
+      const term = document.createElement("dt");
+      term.textContent = label;
+      const description = document.createElement("dd");
+      description.textContent = String(value);
+      if (mono) description.className = "mono";
+      details.querySelector("dl").appendChild(term);
+      details.querySelector("dl").appendChild(description);
+    }
+
+    function selectNode(id, focus) {
+      const node = nodeById.get(id);
+      const group = groups.get(id);
+      if (!node || !group) return;
+      selectedId = id;
+      groups.forEach((item, nodeId) => {
+        const selected = nodeId === id;
+        item.classList.toggle("selected", selected);
+        item.setAttribute("aria-pressed", selected ? "true" : "false");
+      });
+      details.replaceChildren();
+      const heading = document.createElement("h4");
+      heading.textContent = `${kindLabels[node.kind] || "Node"}${node.kind === "sink" && cveId ? ` · ${cveId}` : ""}`;
+      const label = document.createElement("code");
+      label.className = "attack-graph-selected-label";
+      label.textContent = node.label || node.id;
+      const list = document.createElement("dl");
+      details.append(heading, label, list);
+      const location = [node.file, node.line, node.column].filter((part) =>
+        part !== undefined && part !== null && part !== "").join(":");
+      addDetail("Source", location, true);
+      addDetail("Exposure", node.entrypoint_type);
+      if (node.http_methods && node.http_methods.length) {
+        addDetail("HTTP route", `${node.http_methods.join(", ")} ${node.route_path || ""}`.trim(), true);
+      } else {
+        addDetail("Route", node.route_path, true);
+      }
+      addDetail("Package module", node.module, true);
+      addDetail("Called symbol", node.symbol, true);
+      addDetail("Call depth", graph.depth);
+      if (focus) group.focus();
+    }
+
+    groups.forEach((group, id) => {
+      group.addEventListener("click", () => selectNode(id, false));
+      group.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          selectNode(id, false);
+        }
+      });
+    });
+
+    function clientPoint(clientX, clientY) {
+      const point = svg.createSVGPoint();
+      point.x = clientX;
+      point.y = clientY;
+      return point.matrixTransform(svg.getScreenCTM().inverse());
+    }
+
+    let drag = null;
+    svg.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || event.target.closest(".graph-node")) return;
+      const point = clientPoint(event.clientX, event.clientY);
+      drag = { pointerId: event.pointerId, x: point.x, y: point.y, panX, panY };
+      svg.setPointerCapture(event.pointerId);
+      svg.classList.add("dragging");
+      event.preventDefault();
+    });
+    svg.addEventListener("pointermove", (event) => {
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      const point = clientPoint(event.clientX, event.clientY);
+      panX = drag.panX + point.x - drag.x;
+      panY = drag.panY + point.y - drag.y;
+      updateCamera();
+    });
+    function finishDrag(event) {
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      if (svg.hasPointerCapture(event.pointerId)) svg.releasePointerCapture(event.pointerId);
+      drag = null;
+      svg.classList.remove("dragging");
+    }
+    svg.addEventListener("pointerup", finishDrag);
+    svg.addEventListener("pointercancel", finishDrag);
+    svg.addEventListener("wheel", (event) => {
+      if (!event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      const point = clientPoint(event.clientX, event.clientY);
+      zoomAt(scale * (event.deltaY < 0 ? 1.12 : 0.89), point.x, point.y);
+    }, { passive: false });
+    svg.addEventListener("keydown", (event) => {
+      if (event.target !== svg) return;
+      if (event.key === "+" || event.key === "=") {
+        event.preventDefault();
+        zoomAt(scale * 1.18);
+      } else if (event.key === "-") {
+        event.preventDefault();
+        zoomAt(scale / 1.18);
+      } else if (event.key === "0") {
+        event.preventDefault();
+        scale = 1;
+        panX = 0;
+        panY = 0;
+        updateCamera();
+      } else if (event.key.startsWith("Arrow")) {
+        event.preventDefault();
+        if (event.key === "ArrowLeft") panX += 24;
+        if (event.key === "ArrowRight") panX -= 24;
+        if (event.key === "ArrowUp") panY += 24;
+        if (event.key === "ArrowDown") panY -= 24;
+        updateCamera();
+      }
+    });
+
+    root.querySelectorAll("[data-graph-action]").forEach((button) => {
+      button.addEventListener("click", () => {
+        const action = button.dataset.graphAction;
+        if (action === "zoom-in") zoomAt(scale * 1.18);
+        if (action === "zoom-out") zoomAt(scale / 1.18);
+        if (action === "reset") {
+          scale = 1;
+          panX = 0;
+          panY = 0;
+          updateCamera();
+          selectNode(selectedId, false);
+        }
+      });
+    });
+    updateCamera();
+    selectNode(nodes[0].id, false);
   }
 
   function renderDrawerContent(finding) {
@@ -957,22 +1395,26 @@
           <div class="dossier-hero-header">
             <span class="dossier-ai-badge">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>
-              Claude AI Assessment
+              AI assessment
             </span>
             <div class="ai-badges-group">
               ${finding.confidence ? `<span class="sig">${esc(finding.confidence)} confidence</span>` : ""}
-              ${finding.grounded === true ? '<span class="sig exposure">100% Grounded</span>' : ''}
+              ${finding.grounded === true ? '<span class="sig exposure">Evidence checked</span>' : ''}
             </div>
           </div>
           <p class="dossier-explanation">${esc(finding.explanation || finding.title || "No explanation available.")}</p>
 
           ${reachable ? `
             <div class="ai-threat-banner active-threat" style="margin-top:14px;">
-              <span>⚡ Attack Surface Confirmed:</span> Imported in application execution tree with entrypoint <code>${esc(extra.exposure_entrypoint || "main")}</code>.
+              <span>Reachable code:</span> imported in the application execution tree with entrypoint <code>${esc(extra.exposure_entrypoint || "main")}</code>.
             </div>
           ` : unreachable ? `
             <div class="ai-threat-banner harmless-threat" style="margin-top:14px;">
-              <span>🛡️ Safe Noise:</span> Not imported or executed in codebase. Demoted by reachability engine.
+              ${(extra.candidate_symbols || []).length ? `
+                <span>Symbol check:</span> No known-vulnerable function was called. Package imports alone do not make this CVE reachable.
+              ` : `
+                <span>No observed execution path:</span> not imported or executed in the scanned codebase. Demoted by reachability engine.
+              `}
             </div>
           ` : ''}
         </div>
@@ -999,7 +1441,7 @@
         <div class="fix-dossier-card">
           <div class="fix-dossier-header">
             <h4>Recommended Fix Action</h4>
-            <span class="gate-badge pass">Verified Upgrade</span>
+            <span class="gate-badge pass">Fix available</span>
           </div>
           <p style="margin:6px 0;font-size:13.5px;color:var(--text);">${esc(finding.suggested_fix || "No fix suggestion available.")}</p>
           ${fixCmd ? `
@@ -1011,21 +1453,22 @@
         </div>
       `;
     } else if (activeDrawerTab === "path") {
-      if (!exploitPath.length) {
+      const graph = extra.exploit_graph || {};
+      const hasGraph = Array.isArray(graph.nodes) && graph.nodes.length > 0;
+      if (!exploitPath.length && !hasGraph) {
         body = `
           <div class="attack-flow-card" style="text-align:center;padding:36px 20px;">
-            <p class="muted" style="margin:0;">No exploit path traced. The package is either unused in this project or has no network/CLI exposure entrypoints.</p>
+            <p class="muted" style="margin:0;">No exploit path traced. The package is either unused in this project or has no network/CLI/local exposure entrypoints.</p>
           </div>
         `;
       } else {
         const stepsHtml = exploitPath.map((step, idx) => {
           const isEntry = idx === 0;
           const isSink = idx === exploitPath.length - 1;
-          const icon = isEntry ? "📍" : isSink ? "💥" : "⚡";
-          const title = isEntry ? "Application Entrypoint" : isSink ? `Vulnerability Sink (${finding.cve_id})` : `Internal Call Step #${idx}`;
+          const title = isEntry ? "Application Entrypoint" : isSink ? `Vulnerability Sink (${esc(finding.cve_id)})` : `Internal Call Step #${idx}`;
           return `
             <div class="flow-step-item">
-              <div class="flow-step-icon ${isSink ? "sink" : ""}">${icon}</div>
+              <div class="flow-step-icon ${isSink ? "sink" : ""}">${isEntry ? "E" : isSink ? "S" : "F"}</div>
               <div class="flow-step-body">
                 <h5>${title}</h5>
                 <code class="flow-step-code">${esc(step)}</code>
@@ -1035,13 +1478,40 @@
         }).join("");
 
         body = `
-          <div class="attack-flow-card">
-            <h4 style="margin:0 0 16px;font-size:11px;text-transform:uppercase;letter-spacing:0.1em;color:var(--text-3);">Exploit Execution Chain</h4>
-            <div class="flow-steps">${stepsHtml}</div>
-          </div>
+          ${hasGraph ? `
+            <section class="attack-graph" id="attack-graph" aria-label="Interactive exploit path">
+              <div class="attack-graph-toolbar">
+                <div>
+                  <span class="attack-graph-title">Exploit execution graph</span>
+                  <span class="attack-graph-subtitle">${esc(finding.exposure || "local")} exposure · ${graph.nodes.length} nodes</span>
+                </div>
+                <div class="attack-graph-controls" aria-label="Graph zoom controls">
+                  <button type="button" class="graph-control" data-graph-action="zoom-out" aria-label="Zoom out" title="Zoom out">−</button>
+                  <span class="graph-zoom-readout" aria-live="polite">100%</span>
+                  <button type="button" class="graph-control" data-graph-action="zoom-in" aria-label="Zoom in" title="Zoom in">+</button>
+                  <button type="button" class="graph-control graph-reset" data-graph-action="reset" aria-label="Reset graph view" title="Reset view">Reset</button>
+                </div>
+              </div>
+              <div class="attack-graph-viewport">
+                <svg class="attack-graph-svg" role="group" aria-label="Attack path graph. Drag to pan, use plus and minus to zoom, or select a node for details." tabindex="0" preserveAspectRatio="xMidYMid meet"></svg>
+              </div>
+              <p class="attack-graph-hint">Drag to pan · Ctrl/⌘ + scroll to zoom · Select a node for evidence</p>
+              <div class="attack-graph-detail" aria-live="polite"></div>
+            </section>
+            <details class="flow-fallback">
+              <summary>Show linear call path</summary>
+              <div class="flow-steps">${stepsHtml}</div>
+            </details>
+          ` : `
+            <div class="attack-flow-card">
+              <h4 style="margin:0 0 16px;font-size:11px;text-transform:uppercase;letter-spacing:0.1em;color:var(--text-3);">Exploit Execution Chain</h4>
+              <div class="flow-steps">${stepsHtml}</div>
+            </div>
+          `}
           <div class="callout ok" style="margin-top:16px;">
             <strong>Static Reachability Engine:</strong> Reached via <code>${esc(extra.exposure_entrypoint || "entrypoint")}</code>. Exposure type: <b>${esc(finding.exposure || "local")}</b>.
           </div>
+          <p class="muted small" style="margin:10px 2px 0;">Static AST paths are evidence-backed heuristics, not proof of exploitability; dynamic dispatch and framework magic can hide additional calls.</p>
         `;
       }
     } else if (activeDrawerTab === "grounding") {
@@ -1055,7 +1525,7 @@
             Grounding Audit Proof · Score ${score}
           </div>
           <p style="margin:0;font-size:13px;color:#065F46;">
-            Every statement made by the AI model was mathematically verified against the official NVD database and static AST analysis.
+            Claims are checked against available advisory records and static code evidence. Missing or conflicting evidence remains visible below.
           </p>
           <ul class="audit-proof-checklist">
             <li>
@@ -1098,6 +1568,13 @@
       add("CISA KEV", finding.kev_listed ? "Listed" : "Not listed");
       add("Due date", finding.kev_due_date || "—");
       add("Exposure", finding.exposure || "unknown");
+      add("Used in code", finding.reachable === true ? "yes" : finding.reachable === false ? "no" : "unknown");
+      if ((extra.candidate_symbols || []).length) {
+        add("Vulnerable symbols", extra.candidate_symbols.join(", "), true);
+      }
+      if ((extra.reachable_symbols || []).length) {
+        add("Called symbols", extra.reachable_symbols.join(", "), true);
+      }
 
       body = `
         <dl class="meta" style="margin-top:18px;">${meta.join("")}</dl>
@@ -1107,6 +1584,9 @@
     }
 
     $("drawer-body").innerHTML = body;
+    if (activeDrawerTab === "path" && extra.exploit_graph) {
+      initAttackGraph(extra.exploit_graph, finding.cve_id);
+    }
   }
 
   function copyDrawerCVE() {
@@ -1132,9 +1612,15 @@
   }
 
   function closeDrawer() {
+    const returnTo = drawerReturnFocus;
     $("drawer").classList.remove("open");
     $("drawer").setAttribute("aria-hidden", "true");
+    document.body.classList.remove("drawer-open");
     $("scrim").classList.add("hidden");
+    drawerReturnFocus = null;
+    if (returnTo && returnTo.isConnected && typeof returnTo.focus === "function") {
+      returnTo.focus();
+    }
   }
 
   // --- folder picker --------------------------------------------------
@@ -1232,13 +1718,13 @@
   }
 
   async function shutdown() {
-    if (!window.confirm("Stop the local DevSecOps Chain server?")) return;
+    if (!window.confirm("Stop the local Void server?")) return;
     stopPolling();
     try { await api("/api/shutdown", { method: "POST" }); } catch (_) { /* already down */ }
     document.body.innerHTML = `
-      <main class="shell goodbye">
+      <main class="app-main goodbye">
         <section class="panel">
-          <p class="eyebrow">DevSecOps Chain</p>
+          <p class="eyebrow">Void</p>
           <h2>Server stopped</h2>
           <p class="muted">You can close this tab. Double-click
             <span class="mono">Launch DevSecOps Web.bat</span> to start again.</p>
@@ -1254,27 +1740,49 @@
       job = data.job;
       if (job.status === "running") {
         setRunning(true);
+        setPhase("scanning");
         startPolling();
       } else if (job.status === "done") {
         renderResults(job);
       } else if (job.status === "error") {
+        setPhase("setup");
         showError(job.error || "The last scan failed.");
       }
     } catch (error) {
+      setPhase("setup");
       showError("This page is out of date. Refresh the browser to reconnect.");
     }
   }
 
   // --- wiring ---------------------------------------------------------
+  const launchScanBtn = $("launch-scan-btn");
+  if (launchScanBtn) {
+    launchScanBtn.addEventListener("click", () => {
+      clearError();
+      setPhase("setup");
+      window.scrollTo({ top: 0, behavior: "auto" });
+    });
+  }
+  const backToLandingBtn = $("back-to-landing-btn");
+  if (backToLandingBtn) {
+    backToLandingBtn.addEventListener("click", () => {
+      setPhase("landing");
+      window.scrollTo({ top: 0, behavior: "auto" });
+    });
+  }
   $("scan-form").addEventListener("submit", startScan);
   qsa('input[name="mode"]').forEach((radio) => radio.addEventListener("change", syncMode));
   $("offline").addEventListener("change", syncMode);
   $("llm").addEventListener("change", syncModelField);
   $("ollama-model").addEventListener("change", savePrefs);
   $("path").addEventListener("change", savePrefs);
-  ["reachability", "policy"].forEach((id) => $(id).addEventListener("change", savePrefs));
+  $("repository").addEventListener("change", savePrefs);
+  ["reachability", "symbol-level", "policy"].forEach((id) => $(id).addEventListener("change", savePrefs));
   $("doctor-btn").addEventListener("click", loadDoctor);
   $("doctor-top-btn").addEventListener("click", () => {
+    if (document.body.dataset.phase === "landing") {
+      setPhase("setup");
+    }
     loadDoctor();
     const panel = $("readiness");
     if (panel) panel.scrollIntoView({ block: "nearest", behavior: "smooth" });
@@ -1305,26 +1813,33 @@
     button.addEventListener("click", () => downloadExport(button.dataset.export));
   });
   $("shutdown-btn").addEventListener("click", shutdown);
+  $("new-scan-btn").addEventListener("click", showSetup);
 
   // Quick stat card filtering
   qsa(".stat.clickable").forEach((card) => {
-    card.addEventListener("click", () => {
+    const activate = () => {
       const filter = card.dataset.filter || "";
-      if (activeStatFilter === filter && filter !== "") {
-        activeStatFilter = "";
-      } else {
-        activeStatFilter = filter;
-      }
-      qsa(".stat.clickable").forEach((c) => {
-        c.classList.toggle("active", c.dataset.filter === activeStatFilter && activeStatFilter !== "");
+      activeStatFilter = activeStatFilter === filter && filter !== "" ? "" : filter;
+      qsa(".stat.clickable").forEach((item) => {
+        const selected = item.dataset.filter === activeStatFilter;
+        item.classList.toggle("active", selected && activeStatFilter !== "");
+        item.setAttribute("aria-pressed", selected ? "true" : "false");
       });
       applyFilters();
+    };
+    card.addEventListener("click", activate);
+    card.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        activate();
+      }
     });
   });
 
   // Table header sorting
   qsa("thead th.sortable").forEach((th) => {
-    th.addEventListener("click", () => {
+    th.tabIndex = 0;
+    const sort = () => {
       const col = th.dataset.sort;
       if (sortCol === col) {
         sortDir = sortDir === "asc" ? "desc" : "asc";
@@ -1333,6 +1848,13 @@
         sortDir = (col === "priority" || col === "severity") ? "desc" : "asc";
       }
       renderTable();
+    };
+    th.addEventListener("click", sort);
+    th.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        sort();
+      }
     });
   });
 
@@ -1357,6 +1879,12 @@
       copyCommand(copy.dataset.cmd, copy);
       return;
     }
+    const graphButton = event.target.closest("[data-open-path]");
+    if (graphButton) {
+      activeDrawerTab = "path";
+      openDrawer(Number(graphButton.dataset.openPath));
+      return;
+    }
     const card = event.target.closest(".finding-card");
     if (card && card.dataset.idx !== undefined) {
       openDrawer(Number(card.dataset.idx));
@@ -1364,17 +1892,18 @@
   });
 
   // Drawer tab clicks
-  qsa(".drawer-tab").forEach((tab) => {
-    tab.addEventListener("click", () => {
-      activeDrawerTab = tab.dataset.tab;
-      qsa(".drawer-tab").forEach((t) => {
-        const isActive = t.dataset.tab === activeDrawerTab;
-        t.classList.toggle("active", isActive);
-        t.setAttribute("aria-selected", isActive ? "true" : "false");
-      });
-      if (currentDrawerIndex >= 0 && job && job.findings[currentDrawerIndex]) {
-        renderDrawerContent(job.findings[currentDrawerIndex]);
-      }
+  qsa(".drawer-tab").forEach((tab, index) => {
+    tab.addEventListener("click", () => selectDrawerTab(tab.dataset.tab));
+    tab.addEventListener("keydown", (event) => {
+      const tabs = qsa(".drawer-tab");
+      let next = index;
+      if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
+      else if (event.key === "ArrowLeft") next = (index - 1 + tabs.length) % tabs.length;
+      else if (event.key === "Home") next = 0;
+      else if (event.key === "End") next = tabs.length - 1;
+      else return;
+      event.preventDefault();
+      selectDrawerTab(tabs[next].dataset.tab, true);
     });
   });
 
@@ -1389,21 +1918,33 @@
   $("drawer-close").addEventListener("click", closeDrawer);
   $("scrim").addEventListener("click", closeDrawer);
   document.addEventListener("keydown", (event) => {
-    if ($("drawer").classList.contains("open")) {
+    const drawer = $("drawer");
+    if (drawer.classList.contains("open")) {
       if (event.key === "Escape") {
+        event.preventDefault();
         closeDrawer();
         return;
       }
-      if (event.key === "ArrowUp") {
-        event.preventDefault();
-        navigateDrawer(-1);
+      if (event.key === "Tab") {
+        const focusable = qsa("#drawer a[href], #drawer button:not([disabled]), #drawer input:not([disabled]), #drawer select:not([disabled]), #drawer textarea:not([disabled]), #drawer summary, #drawer [tabindex]:not([tabindex='-1'])")
+          .filter((element) => element.getClientRects().length > 0);
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (event.shiftKey && (document.activeElement === first || document.activeElement === drawer)) {
+          event.preventDefault();
+          last?.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first?.focus();
+        }
         return;
       }
-      if (event.key === "ArrowDown") {
+      const navigationTarget = event.target.closest("button, input, select, textarea, summary, [role='tab'], .attack-graph");
+      if (!navigationTarget && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
         event.preventDefault();
-        navigateDrawer(1);
-        return;
+        navigateDrawer(event.key === "ArrowUp" ? -1 : 1);
       }
+      return;
     }
     if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey) return;
     const tag = event.target.tagName;
@@ -1419,6 +1960,6 @@
   restorePrefs();
   syncMode();
   syncModelField();
+  setPhase("landing");
   resume();
-  loadDoctor();
 })();

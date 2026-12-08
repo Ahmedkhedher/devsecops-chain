@@ -26,7 +26,7 @@ from urllib.parse import quote
 from common.finding import Finding
 
 OPENVEX_CONTEXT = "https://openvex.dev/ns/v0.2.0"
-TOOLING = "devsecops-chain/0.2.0"
+TOOLING = "void/0.3.0"
 _ID_NAMESPACE = uuid.UUID("6f2f8f9e-6d5a-4b55-9d8f-2a8f1a8d2f10")
 
 
@@ -62,7 +62,7 @@ def _impact_statement(f: Finding, status: str) -> Optional[str]:
 
 def build_vex(
     findings: list[Finding],
-    author: str = "devsecops-chain",
+    author: str = "void",
     timestamp: Optional[str] = None,
     tooling: str = TOOLING,
 ) -> dict:

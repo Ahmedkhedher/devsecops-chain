@@ -118,6 +118,18 @@ class TestGroundingConflicts(unittest.TestCase):
         self.assertTrue(res.grounded)
         self.assertEqual(res.issues[0].kind, "unverifiable")
 
+    def test_imported_package_with_uncalled_symbol_is_not_a_conflict(self):
+        f = _finding(reachable=False, extra={
+            "package_imported": True,
+            "candidate_symbols": ["full_load", "load"],
+        })
+        f.explanation = (
+            "The package is imported, but none of its known-vulnerable symbols "
+            "are called in this codebase."
+        )
+        res = audit_explanation(f)
+        self.assertTrue(res.grounded, [i.to_dict() for i in res.issues])
+
 
 class TestGroundingEvidence(unittest.TestCase):
     def test_vuln_class_must_appear_in_nvd(self):

@@ -272,7 +272,7 @@ class HistoryStore:
             "SELECT * FROM findings WHERE run_id = ? ORDER BY priority_score DESC",
             (run_id,),
         ).fetchall()
-        return [self._entry_from_row(r) for r in rows]
+        return [_entry_from_row(r) for r in rows]
 
     def prune(self, keep: int = 100) -> int:
         """Delete all but the newest `keep` runs. Returns rows removed."""

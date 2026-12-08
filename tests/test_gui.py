@@ -55,6 +55,18 @@ class TestMakeOptions(unittest.TestCase):
         self.assertFalse(opts.do_reachability)
         self.assertIsNone(opts.code_root)
 
+    def test_symbol_level_requires_reachability(self):
+        opts = make_options(
+            Path("/x"), online=False, reach=True, llm="stub", top=0,
+            symbol_level=True,
+        )
+        self.assertTrue(opts.symbol_level)
+        opts = make_options(
+            Path("/x"), online=False, reach=False, llm="stub", top=0,
+            symbol_level=True,
+        )
+        self.assertFalse(opts.symbol_level)
+
     def test_top_zero_is_none(self):
         self.assertIsNone(make_options(Path("/x"), False, False, "stub", 0).top)
         self.assertEqual(make_options(Path("/x"), False, False, "stub", 12).top, 12)
@@ -103,6 +115,18 @@ class TestRenderDetail(unittest.TestCase):
         text = render_detail(f)
         self.assertIn("CVE-1", text)
         self.assertIn("Used in code: —", text)
+
+    def test_symbol_level_evidence_is_visible(self):
+        f = Finding(
+            cve_id="CVE-1", package="x", version="1", reachable=True,
+            extra={
+                "candidate_symbols": ["full_load", "load"],
+                "reachable_symbols": ["full_load"],
+            },
+        )
+        text = render_detail(f)
+        self.assertIn("Vulnerable symbols: full_load, load", text)
+        self.assertIn("Called symbols:     full_load", text)
 
 
 class TestWrap(unittest.TestCase):

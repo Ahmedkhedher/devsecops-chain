@@ -1,1 +1,1 @@
-"""Local web interface for devsecops-chain."""
+"""Local web interface for Void."""

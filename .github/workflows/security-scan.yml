@@ -1,6 +1,6 @@
 name: security-scan
 
-# Dogfoods the DevSecOps chain on this repository:
+# Dogfoods Void on this repository:
 #   1. the unit-test suite must pass first
 #   2. the repo self-scan is gated by .security/policy.json (enforced)
 #   3. a deterministic demo runs the full pipeline against the intentionally

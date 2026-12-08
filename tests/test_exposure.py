@@ -220,8 +220,142 @@ if __name__ == "__main__":
         self.assertEqual(findings[1].exposure, "none")
         self.assertEqual(findings[1].exploit_path, [])
 
+    def test_apply_scopes_symbols_to_each_finding(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            _write(root, "web.py", WEB_APP)
+            findings = [
+                Finding(cve_id="CVE-GET", package="requests", version="2.6.0",
+                        extra={"candidate_symbols": ["get"]}),
+                Finding(cve_id="CVE-POST", package="requests", version="2.6.0",
+                        extra={"candidate_symbols": ["post"]}),
+            ]
+            apply_exposure(findings, root,
+                           package_symbols={"requests": ["get", "post"]})
+        self.assertEqual(findings[0].exposure, "network")
+        self.assertIn("requests.get()", findings[0].exploit_path[-1])
+        self.assertEqual(findings[0].extra["exploit_graph"]["nodes"][-1]["symbol"], "get")
+        self.assertEqual(findings[1].exposure, "unlinked")
+        self.assertEqual(findings[1].exploit_path, [])
+        self.assertEqual(findings[1].extra["exploit_graph"]["nodes"], [])
+
     def test_empty_findings(self):
         self.assertEqual(apply_exposure([], Path(".")), [])
+
+
+class TestExposureGraph(unittest.TestCase):
+    def test_graph_edges_follow_the_selected_call_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            _write(root, "app.py", '''
+import requests
+
+def sink():
+    return requests.get("https://x")
+
+def middle():
+    return sink()
+
+def entry():
+    return middle()
+
+if __name__ == "__main__":
+    entry()
+''')
+            result = analyze_exposure(root, ["requests"])["requests"]
+        graph = result.graph
+        self.assertEqual(graph["schema_version"], 1)
+        self.assertEqual(graph["analysis"], "python-ast")
+        self.assertEqual(graph["exposure"], "local")
+        self.assertEqual(graph["entrypoint"], "app.py:entry")
+        self.assertEqual(graph["entrypoint_id"], "app:entry")
+        self.assertEqual(graph["depth"], 2)
+        self.assertEqual([node["label"] for node in graph["nodes"]], result.path)
+        self.assertEqual([node["kind"] for node in graph["nodes"]], [
+            "entrypoint", "function", "function", "sink",
+        ])
+        self.assertEqual([(edge["source"], edge["target"]) for edge in graph["edges"]], [
+            (node["id"], graph["nodes"][index + 1]["id"])
+            for index, node in enumerate(graph["nodes"][:-1])
+        ])
+        sink = graph["nodes"][-1]
+        self.assertEqual(sink["module"], "requests")
+        self.assertEqual(sink["symbol"], "get")
+        self.assertEqual(sink["function_id"], "app:sink")
+        self.assertEqual(sink["file"], "app.py")
+        self.assertEqual(sink["line"], 5)
+        self.assertGreaterEqual(sink["column"], 1)
+
+    def test_route_graph_carries_http_and_source_metadata(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            _write(root, "api.py", '''
+from flask import Flask
+import requests
+
+app = Flask(__name__)
+
+@app.route("/items", methods=["POST"])
+def create_item():
+    return requests.post("https://x", json={})
+''')
+            graph = analyze_exposure(root, ["requests"])["requests"].graph
+        entry = graph["nodes"][0]
+        self.assertEqual(entry["kind"], "entrypoint")
+        self.assertEqual(entry["entrypoint_type"], "network")
+        self.assertEqual(entry["route_path"], "/items")
+        self.assertEqual(entry["http_methods"], ["POST"])
+        self.assertEqual(entry["file"], "api.py")
+        self.assertEqual(entry["line"], 8)
+        self.assertEqual(graph["nodes"][-1]["label"], "requests.post()")
+        self.assertEqual(graph["nodes"][-1]["line"], 9)
+
+    def test_none_and_unlinked_graphs_have_no_invented_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            _write(root, "web.py", WEB_APP)
+            results = analyze_exposure(root, ["urllib3", "django"])
+        for package in ("urllib3", "django"):
+            graph = results[package].graph
+            self.assertEqual(graph["schema_version"], 1)
+            self.assertEqual(graph["exposure"], results[package].exposure)
+            self.assertIsNone(graph["entrypoint"])
+            self.assertEqual(graph["nodes"], [])
+            self.assertEqual(graph["edges"], [])
+
+    def test_graph_ids_are_stable_across_analysis_runs(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            _write(root, "app.py", '''
+import requests
+
+def fetch():
+    return requests.get("https://x")
+
+if __name__ == "__main__":
+    fetch()
+''')
+            first = analyze_exposure(root, ["requests"])["requests"].graph
+            second = analyze_exposure(root, ["requests"])["requests"].graph
+        self.assertEqual(first, second)
+        self.assertEqual(first["nodes"][-1]["id"],
+                         "sink:app:fetch:get:5:12")
+
+    def test_apply_attaches_graph_and_clears_stale_entrypoint(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            _write(root, "web.py", WEB_APP)
+            findings = [
+                Finding(cve_id="CVE-1", package="requests", version="2.6.0"),
+                Finding(cve_id="CVE-2", package="django", version="1.11",
+                        extra={"exposure_entrypoint": "old.py:main"}),
+            ]
+            expected = analyze_exposure(root, ["requests"])["requests"].graph
+            apply_exposure(findings, root)
+        self.assertEqual(findings[0].extra["exploit_graph"], expected)
+        self.assertTrue(findings[0].extra["exploit_graph"]["nodes"])
+        self.assertEqual(findings[1].extra["exploit_graph"]["nodes"], [])
+        self.assertNotIn("exposure_entrypoint", findings[1].extra)
 
 
 if __name__ == "__main__":

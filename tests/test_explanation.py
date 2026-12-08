@@ -208,6 +208,19 @@ class TestExplainer(unittest.TestCase):
         self.assertGreaterEqual(out.extra["grounding"]["checked_claims"], 6)
         self.assertEqual(out.extra["grounding"]["issues"], [])
 
+    def test_stub_distinguishes_imported_package_from_unused_symbol(self):
+        f = Finding(
+            cve_id="CVE-2020-14343", package="pyyaml", version="5.1",
+            severity="CRITICAL", cvss=9.8, fixed_version="5.4",
+            reachable=False,
+            extra={"package_imported": True,
+                   "candidate_symbols": ["full_load", "load"]},
+        )
+        out = Explainer(llm=StubLLM()).explain(f)
+        self.assertIn("no calls to the known-vulnerable functions", out.explanation)
+        self.assertNotIn("not imported", out.explanation)
+        self.assertTrue(out.grounded, out.extra["grounding"]["issues"])
+
     def test_prompt_is_grounded_and_passed_to_llm(self):
         stub = StubLLM()
         f = Finding(cve_id="CVE-9", package="flask", version="0.12", fixed_version="2.0")

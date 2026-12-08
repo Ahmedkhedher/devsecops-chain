@@ -25,7 +25,7 @@ if (-not (Test-Path $pythonw)) {
 }
 
 $desktop = [Environment]::GetFolderPath("Desktop")
-$name = if ($Web) { "DevSecOps Web Console.lnk" } else { "DevSecOps Chain.lnk" }
+$name = if ($Web) { "Void Web Console.lnk" } else { "Void.lnk" }
 $shortcutPath = Join-Path $desktop $name
 
 $shell = New-Object -ComObject WScript.Shell

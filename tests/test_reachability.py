@@ -129,6 +129,22 @@ class TestApplyReachability(unittest.TestCase):
             findings = [Finding(cve_id="CVE-Y", package="pyyaml", version="5.1")]
             apply_reachability(findings, root, package_symbols={"pyyaml": ["load"]})
             self.assertFalse(findings[0].reachable)
+            self.assertTrue(findings[0].extra["package_imported"])
+
+    def test_symbols_are_scoped_to_each_finding(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            _write(root, "app.py", "import requests\nrequests.get('https://x')\n")
+            findings = [
+                Finding(cve_id="CVE-GET", package="requests", version="1",
+                        extra={"candidate_symbols": ["get"]}),
+                Finding(cve_id="CVE-POST", package="requests", version="1",
+                        extra={"candidate_symbols": ["post"]}),
+            ]
+            apply_reachability(findings, root,
+                               package_symbols={"requests": ["get", "post"]})
+        self.assertTrue(findings[0].reachable)
+        self.assertFalse(findings[1].reachable)
 
     def test_caches_per_package(self):
         with tempfile.TemporaryDirectory() as d:

@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime as dt
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -183,19 +184,51 @@ def policy_status(path: Optional[Path] = None) -> dict:
     }
 
 
+def git_status(timeout: float = 3.0) -> dict:
+    git = shutil.which("git")
+    if not git:
+        return {
+            "status": "missing",
+            "detail": "Git is not installed or not available on PATH",
+            "hint": "Install Git to scan GitHub repositories, or use a local folder.",
+        }
+    try:
+        result = subprocess.run(
+            [git, "--version"], capture_output=True, text=True, timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "status": "error",
+            "detail": f"Git could not be queried: {exc}",
+            "hint": "Reinstall Git or check that it runs from a terminal.",
+        }
+    if result.returncode != 0:
+        return {
+            "status": "error",
+            "detail": "Git is installed but could not report its version",
+            "hint": "Check that Git runs from a terminal.",
+        }
+    version = (result.stdout or result.stderr).strip() or "Git (unknown version)"
+    return {"status": "ok", "detail": version}
+
+
 def environment_report(policy_path: Optional[Path] = None) -> dict:
     trivy, ollama = trivy_status(), ollama_status()
     policy = policy_status(policy_path)
+    git = git_status()
     return {
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
         "python": sys.version.split()[0],
         "trivy": trivy,
+        "git": git,
         "ollama": ollama,
         "openai": openai_status(),
         "policy": policy,
         "capabilities": {
             "demo": True,
             "live_scan": trivy["status"] in ("ok", "warn"),
+            "github_scan": git["status"] == "ok" and trivy["status"] in ("ok", "warn"),
             "ollama_explanations": ollama["status"] == "ok",
             "policy_gate": policy["status"] in ("ok", "warn"),
         },

@@ -1,0 +1,81 @@
+#!/bin/sh
+set -eu
+
+usage() {
+  printf '%s\n' \
+    'Usage: voidctl <status|logs|scan|start|stop|restart|config>' \
+    '  status   show service health and the latest scan state' \
+    '  logs     follow scanner output and alerts in the journal' \
+    '  scan     restart the watcher for an immediate scan' \
+    '  config   edit /etc/void-watcher.env, then restart'
+}
+
+case "${1:-}" in
+  status)
+    /usr/bin/systemctl --no-pager --full status void-watcher.service || true
+    /usr/bin/python3 - /var/lib/void-watcher/state.json <<'PY'
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+if not path.exists():
+    print("No scan state yet.")
+    raise SystemExit(0)
+try:
+    state = json.loads(path.read_text(encoding="utf-8"))
+except (OSError, ValueError) as exc:
+    print(f"Could not read scan state: {exc}")
+    raise SystemExit(1)
+
+print("\nLatest scan")
+print(f"  Status:       {state.get('status', 'unknown')}")
+print(f"  Finished:     {state.get('last_scan_at', 'never')}")
+print(f"  Duration:     {state.get('last_duration_seconds', 0)}s")
+print(f"  Files:        {state.get('file_count', 0)}")
+print(f"  Findings:     {state.get('finding_count', 0)}")
+passed = state.get("policy_passed")
+print(f"  Policy gate:  {'PASS' if passed is True else 'FAIL' if passed is False else 'not evaluated'}")
+if state.get("last_error"):
+    print(f"  Last error:   {state['last_error']}")
+if state.get("last_delta"):
+    print(f"  Delta:        {state['last_delta']}")
+PY
+    ;;
+  logs)
+    shift
+    exec /usr/bin/journalctl -u void-watcher.service -n 50 -f "$@"
+    ;;
+  scan|start|stop|restart)
+    action=$1
+    if [ "$action" = scan ]; then
+      action=restart
+    fi
+    if [ "$(id -u)" -eq 0 ]; then
+      exec /usr/bin/systemctl "$action" void-watcher.service
+    fi
+    if command -v sudo >/dev/null 2>&1; then
+      exec sudo /usr/bin/systemctl "$action" void-watcher.service
+    fi
+    printf '%s\n' 'Run as root or install sudo to manage the service.' >&2
+    exit 1
+    ;;
+  config)
+    shift
+    if [ "$(id -u)" -eq 0 ]; then
+      exec "${EDITOR:-vi}" /etc/void-watcher.env
+    fi
+    if command -v sudo >/dev/null 2>&1; then
+      exec sudoedit /etc/void-watcher.env
+    fi
+    printf '%s\n' 'Run as root or install sudo to edit the configuration.' >&2
+    exit 1
+    ;;
+  ""|-h|--help|help)
+    usage
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac

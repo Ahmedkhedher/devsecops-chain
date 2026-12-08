@@ -267,10 +267,19 @@ def audit_explanation(f: Finding, text: Optional[str] = None) -> GroundingResult
                 ))
 
         # 9. Reachability claims must match the analysis.
+        imported_but_symbols_unused = (
+            f.reachable is False
+            and bool((f.extra or {}).get("candidate_symbols"))
+            and (f.extra or {}).get("package_imported") is True
+            and re.search(r"\b(?:is|was) imported\b", low) is not None
+            and re.search(r"\b(?:no|none|not)\b.*\b(?:called|used)\b", low) is not None
+        )
         for pattern in USED_CLAIMS:
             for m in re.finditer(pattern, low):
                 checks += 1
                 if f.reachable is False and not _negated(low, m.start()):
+                    if imported_but_symbols_unused:
+                        continue
                     issues.append(GroundingIssue(
                         "conflict", sentence,
                         "claims the dependency is used but reachability found it unused",

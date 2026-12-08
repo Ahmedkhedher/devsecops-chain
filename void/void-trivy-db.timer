@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily Trivy vulnerability database refresh for Void Watch
+
+[Timer]
+OnCalendar=*-*-* 06:00:00
+RandomizedDelaySec=30m
+Persistent=true
+AccuracySec=5m
+Unit=void-trivy-db.service
+
+[Install]
+WantedBy=timers.target

@@ -191,7 +191,12 @@ class StubLLM:
 
         reach = self._REACH.search(prompt)
         if reach:
-            if reach.group(1).startswith("the vulnerable package IS"):
+            if "none of its known-vulnerable symbols are called" in reach.group(1):
+                sentences.append(
+                    "Static analysis found no calls to the known-vulnerable functions "
+                    "in this codebase."
+                )
+            elif reach.group(1).startswith("the vulnerable package IS"):
                 sentences.append("The package is imported and reachable in this codebase.")
             elif "does NOT" in reach.group(1):
                 sentences.append("The package is not imported or used in this codebase.")
@@ -236,8 +241,16 @@ def build_prompt(f: Finding, context: Optional[CVEContext] = None) -> str:
     if f.kev_due_date:
         lines.append(f"- CISA remediation due date: {f.kev_due_date}")
     if f.reachable is not None:
-        reach = "the vulnerable package IS imported/used in this codebase" if f.reachable \
-            else "the vulnerable package does NOT appear to be used in this codebase"
+        if f.reachable:
+            reach = "the vulnerable package IS imported/used in this codebase"
+        elif ((f.extra or {}).get("candidate_symbols")
+              and (f.extra or {}).get("package_imported")):
+            reach = (
+                "the vulnerable package IS imported, but none of its "
+                "known-vulnerable symbols are called in this codebase"
+            )
+        else:
+            reach = "the vulnerable package does NOT appear to be used in this codebase"
         lines.append(f"- Reachability: {reach}")
     if f.exposure and f.exposure != "none":
         path = " -> ".join(f.exploit_path) if f.exploit_path else "no traced path"

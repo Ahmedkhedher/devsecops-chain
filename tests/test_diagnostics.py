@@ -171,20 +171,39 @@ class TestPolicyStatus(unittest.TestCase):
         self.assertEqual(status["expired_waivers"][0]["id"], "w1")
 
 
+class TestGitStatus(unittest.TestCase):
+    def test_missing_git_has_a_repository_scan_hint(self):
+        with patch.object(doctor.shutil, "which", return_value=None):
+            status = doctor.git_status()
+        self.assertEqual(status["status"], "missing")
+        self.assertIn("GitHub", status["hint"])
+
+    def test_available_git_reports_its_version(self):
+        result = subprocess.CompletedProcess([], 0, "git version 2.47.0\n", "")
+        with patch.object(doctor.shutil, "which", return_value="/usr/bin/git"), \
+             patch.object(doctor.subprocess, "run", return_value=result):
+            status = doctor.git_status()
+        self.assertEqual(status["status"], "ok")
+        self.assertIn("2.47.0", status["detail"])
+
+
 class TestEnvironmentReport(unittest.TestCase):
     def test_capabilities_follow_the_component_statuses(self):
         fake = {
             "trivy": {"status": "ok", "detail": "Trivy 0.58.1"},
+            "git": {"status": "ok", "detail": "git version 2.47.0"},
             "ollama": {"status": "missing", "detail": "down", "models": []},
             "openai": {"status": "missing", "detail": "no key"},
             "policy": {"status": "ok", "detail": "3 rule(s)"},
         }
         with patch.object(doctor, "trivy_status", return_value=fake["trivy"]), \
+             patch.object(doctor, "git_status", return_value=fake["git"]), \
              patch.object(doctor, "ollama_status", return_value=fake["ollama"]), \
              patch.object(doctor, "openai_status", return_value=fake["openai"]), \
              patch.object(doctor, "policy_status", return_value=fake["policy"]):
             report = doctor.environment_report()
         self.assertEqual(report["capabilities"]["live_scan"], True)
+        self.assertEqual(report["capabilities"]["github_scan"], True)
         self.assertEqual(report["capabilities"]["ollama_explanations"], False)
         self.assertEqual(report["capabilities"]["policy_gate"], True)
         self.assertTrue(report["capabilities"]["demo"])

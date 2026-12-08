@@ -39,6 +39,7 @@ from prioritization.kev_client import KEVClient
 from prioritization.scorer import ScorerConfig
 from reachability.ast_checker import apply_reachability
 from reachability.exposure import apply_exposure
+from reachability.symbols import derive_package_symbols
 from explanation.explainer import (
     Explainer, StubLLM, OllamaLLM, OpenAICompatLLM,
     DEFAULT_OLLAMA_MODEL, ollama_host,
@@ -63,6 +64,7 @@ class PipelineOptions:
     top: Optional[int] = None      # limit output to top-N findings
     code_root: Optional[Path] = None
     package_symbols: Optional[dict] = None
+    symbol_level: bool = False     # derive vulnerable symbols; stricter than imports
 
 
 def _make_llm(opts: PipelineOptions):
@@ -98,6 +100,9 @@ def run_pipeline(
     caller's thread -- the GUI marshals it back to the UI thread.
     """
     opts = opts or PipelineOptions()
+    nvd = None
+    if not opts.offline and (opts.do_explain or opts.symbol_level):
+        nvd = NVDClient()
 
     def _stage(msg: str) -> None:
         if progress is not None:
@@ -119,10 +124,17 @@ def run_pipeline(
 
     # --- Phase 5: reachability ---
     if opts.do_reachability and opts.code_root:
-        _stage("Checking reachability (scanning source)")
+        package_symbols = opts.package_symbols
+        if opts.symbol_level and package_symbols is None:
+            _stage("Deriving vulnerable symbols (advisories + NVD)")
+            package_symbols = derive_package_symbols(findings, nvd_client=nvd)
+        _stage(
+            f"Checking symbol reachability ({len(package_symbols)} package(s))"
+            if package_symbols else "Checking reachability (scanning source)"
+        )
         apply_reachability(
             findings, opts.code_root,
-            package_symbols=opts.package_symbols,
+            package_symbols=package_symbols,
         )
         _apply_reachability_penalty(findings)
         # Re-sort after the penalty so demoted findings drop down.
@@ -132,13 +144,12 @@ def run_pipeline(
             _stage("Tracing exploit paths (call graph)")
             apply_exposure(
                 findings, opts.code_root,
-                package_symbols=opts.package_symbols,
+                package_symbols=package_symbols,
             )
 
     # --- Phase 3: explanation ---
     if opts.do_explain:
         _stage(f"Generating explanations ({len(findings)} findings)")
-        nvd = None if opts.offline else NVDClient()
         explainer = Explainer(llm=_make_llm(opts), nvd_client=nvd)
         findings = explainer.explain_all(
             findings,
@@ -183,6 +194,11 @@ def _render_text(findings: list[Finding]) -> str:
             flags.append("reachable")
         elif f.reachable is False:
             flags.append("UNUSED")
+        if f.extra.get("candidate_symbols"):
+            flags.append("symbol-checked")
+        used = f.extra.get("reachable_symbols") or []
+        if used:
+            flags.append(f"used:{','.join(used[:3])}")
         if f.exposure and f.exposure not in ("none", "unlinked"):
             flags.append(f"exposed:{f.exposure}")
         flag_str = f"  [{' '.join(flags)}]" if flags else ""
@@ -227,6 +243,11 @@ def _render_markdown(findings: list[Finding], limit: int = 10) -> str:
             sig.append("unused")
         elif f.reachable is True:
             sig.append("reachable")
+        if f.extra.get("candidate_symbols"):
+            sig.append("symbol-checked")
+        used = f.extra.get("reachable_symbols") or []
+        if used:
+            sig.append(f"used:{','.join(used[:3])}")
         if f.exposure and f.exposure not in ("none", "unlinked"):
             sig.append(f"{f.exposure}-exposed")
         fix = f"`{f.fixed_version}`" if f.fixed_version else "—"
@@ -240,7 +261,7 @@ def _render_markdown(findings: list[Finding], limit: int = 10) -> str:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    p = argparse.ArgumentParser(description="Run the full DevSecOps pipeline.")
+    p = argparse.ArgumentParser(description="Run the full Void security pipeline.")
     p.add_argument("target", nargs="?", help="path/image to scan with Trivy")
     p.add_argument("--from-json", help="parse an existing Trivy JSON report")
     p.add_argument("--code-root", help="source root for reachability analysis")
@@ -272,6 +293,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--no-reachability", action="store_true")
     p.add_argument("--no-exposure", action="store_true",
                    help="skip call-graph exploit-path tracing")
+    p.add_argument("--symbol-level", action="store_true",
+                   help="derive vulnerable function names from advisories/NVD and "
+                        "require an actual call site (stricter than import-only; Python)")
     p.add_argument("--no-explain", action="store_true")
     args = p.parse_args(argv)
 
@@ -285,6 +309,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         ollama_model=args.ollama_model,
         top=args.top,
         code_root=Path(args.code_root) if args.code_root else None,
+        symbol_level=args.symbol_level,
     )
     # Analyze every finding; --top only trims what gets printed/exported.
     # Policy gates and history deltas must see the full result set.

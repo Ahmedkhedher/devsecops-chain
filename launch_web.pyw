@@ -25,7 +25,7 @@ def _show_error(detail: str) -> None:
         root = Tk()
         root.withdraw()
         messagebox.showerror(
-            "DevSecOps Chain web UI failed to start",
+            "Void web UI failed to start",
             f"{detail}\n\nPython: {sys.executable}\nProject: {ROOT}",
         )
         root.destroy()

@@ -1,0 +1,515 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Security Decision Lab · Void</title>
+<style>
+:root {
+  color-scheme: light;
+  --bg: #f5f7f5;
+  --surface: #ffffff;
+  --surface-subtle: #f7f9f7;
+  --surface-hover: #eef3ef;
+  --text: #17201c;
+  --text-2: #4a5851;
+  --muted: #56645d;
+  --line: #dce3de;
+  --line-strong: #c5d0c9;
+  --accent: #165c47;
+  --accent-hover: #104a39;
+  --accent-soft: #eaf3ef;
+  --accent-border: #b7d3c7;
+  --focus: #0c7657;
+  --orange: #8a4a16;
+  --orange-bg: #fcf2e9;
+  --red: #a52d2d;
+  --red-bg: #fbefef;
+  --green: #17694d;
+  --mono: "SFMono-Regular", "Cascadia Mono", Consolas, "Liberation Mono", monospace;
+  --ui: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+* { box-sizing: border-box; }
+
+html { scroll-behavior: smooth; }
+
+body {
+  margin: 0;
+  min-width: 320px;
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.6 var(--ui);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+button, input, select { font: inherit; }
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+summary:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 3px;
+}
+
+main {
+  width: min(1320px, calc(100% - 48px));
+  margin: 0 auto;
+  padding: 42px 0 32px;
+}
+
+header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 32px;
+  padding-bottom: 28px;
+  border-bottom: 1px solid var(--line);
+}
+
+.brand {
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 750;
+  letter-spacing: 0.13em;
+}
+
+h1 {
+  max-width: 720px;
+  margin: 13px 0 10px;
+  font-size: clamp(34px, 4.4vw, 52px);
+  font-weight: 720;
+  letter-spacing: -0.045em;
+  line-height: 1.05;
+}
+
+h2 {
+  margin: 0 0 8px;
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.3;
+}
+
+h3 {
+  margin: 0 0 6px;
+  font-size: 16px;
+  letter-spacing: -0.01em;
+}
+
+p { margin: 8px 0; color: var(--muted); }
+
+button, input, select {
+  min-height: 42px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  padding: 9px 12px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+button { font-weight: 650; cursor: pointer; }
+
+button:hover:not(:disabled) {
+  border-color: #9eafa5;
+  background: var(--surface-hover);
+}
+
+button:disabled { opacity: 0.48; cursor: not-allowed; }
+
+button.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #ffffff;
+}
+
+button.primary:hover:not(:disabled) {
+  border-color: var(--accent-hover);
+  background: var(--accent-hover);
+}
+
+.badge {
+  display: inline-flex;
+  min-height: 28px;
+  align-items: center;
+  padding: 4px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-subtle);
+  color: var(--muted);
+  font: 650 10px/1.4 var(--mono);
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+}
+
+.metrics {
+  display: grid;
+  overflow: hidden;
+  margin: 28px 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--line);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 1px;
+}
+
+.card, .panel {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.card {
+  padding: 20px;
+  border: 0;
+  border-radius: 0;
+}
+
+.label {
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.value {
+  margin: 9px 0 3px;
+  font: 700 34px/1.1 var(--mono);
+  letter-spacing: -0.04em;
+}
+
+.value small {
+  color: var(--muted);
+  font: 450 13px/1.4 var(--ui);
+  letter-spacing: 0;
+}
+
+.layout {
+  display: grid;
+  grid-template-columns: 1.1fr 1fr;
+  gap: 20px;
+}
+
+.panel { padding: 22px; }
+
+.section-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.subtle { color: var(--muted); font-size: 12px; }
+
+.meter {
+  height: 7px;
+  overflow: hidden;
+  margin: 20px 0 10px;
+  border-radius: 999px;
+  background: #e5ebe7;
+}
+
+.meter div {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 180ms ease;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 16px 0;
+}
+
+.fix {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 17px 0;
+  border-top: 1px solid var(--line);
+}
+
+.fix input {
+  width: 18px;
+  height: 18px;
+  min-height: 18px;
+  flex: none;
+  margin: 4px 0 0;
+  accent-color: var(--accent);
+}
+
+.fix label {
+  min-width: 0;
+  flex: 1;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.fix strong { display: block; color: var(--text); }
+
+.points {
+  flex: none;
+  color: var(--accent);
+  font: 650 12px/1.5 var(--mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.scroll {
+  max-height: 430px;
+  overflow: auto;
+  padding-right: 5px;
+}
+
+.notice {
+  margin-top: 18px;
+  padding: 11px 13px;
+  border: 1px solid #e8cfaf;
+  border-left: 3px solid var(--orange);
+  border-radius: 7px;
+  background: var(--orange-bg);
+  color: #71401a;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 18px 0;
+}
+
+.toolbar input { min-width: 180px; flex: 1; }
+.toolbar select { width: auto; }
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+th {
+  padding: 11px 10px;
+  border-bottom: 1px solid var(--line-strong);
+  background: var(--surface-subtle);
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-align: left;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+td {
+  padding: 13px 10px;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+
+tbody tr:last-child td { border-bottom: 0; }
+tbody tr:hover { background: var(--surface-subtle); }
+tr.selected { background: var(--accent-soft); }
+
+td button {
+  min-height: 30px;
+  padding: 3px 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font-weight: 650;
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: var(--accent-border);
+  text-underline-offset: 3px;
+}
+
+td button:hover { background: none; color: var(--accent-hover); }
+
+.severity {
+  font: 700 10px/1.4 var(--mono);
+  letter-spacing: 0.04em;
+}
+
+.CRITICAL { color: var(--red); }
+.HIGH { color: var(--orange); }
+.MEDIUM { color: #705400; }
+.LOW { color: #2d5f9d; }
+.UNKNOWN { color: var(--muted); }
+
+.table-wrap {
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.wide { margin-top: 20px; }
+
+.evidence {
+  display: grid;
+  margin: 20px 0;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px;
+}
+
+.signal {
+  min-width: 0;
+  padding: 13px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-subtle);
+}
+
+.signal strong {
+  display: block;
+  margin-top: 4px;
+  color: var(--text);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.detail-copy { color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+.detail-copy, .section p { color: var(--muted); }
+
+.empty { padding: 30px 10px; color: var(--muted); text-align: center; }
+
+footer {
+  margin: 26px 0 4px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+#detail-title { overflow-wrap: anywhere; }
+
+noscript {
+  display: block;
+  margin: 20px 0;
+  padding: 16px;
+  border: 1px solid #e8cfaf;
+  border-radius: 8px;
+  background: var(--orange-bg);
+  color: #71401a;
+}
+
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { border: 3px solid transparent; border-radius: 999px; background: #aebbb3; background-clip: content-box; }
+::-webkit-scrollbar-track { background: transparent; }
+
+@media (max-width: 950px) {
+  .layout { grid-template-columns: 1fr; }
+  .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  header { align-items: flex-start; flex-direction: column; gap: 12px; }
+}
+
+@media (max-width: 560px) {
+  main { width: calc(100% - 24px); padding-top: 26px; }
+  .card, .panel { padding: 16px; }
+  .value { font-size: 28px; }
+  .evidence { grid-template-columns: 1fr; }
+  .section-head { align-items: flex-start; flex-direction: column; }
+  .metrics { grid-template-columns: 1fr; }
+  .fix { flex-wrap: wrap; }
+  .points { margin-left: 30px; }
+  .toolbar input, .toolbar select { width: 100%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+</style>
+</head>
+<body>
+<main>
+<header><div><div class="brand">VOID / DECISION INTELLIGENCE</div><h1>Less noise.<br>More risk removed.</h1><p>Turn a vulnerability backlog into a deliberate remediation plan.</p></div><div><span class="badge">LOCAL-FIRST · OFFLINE REPORT</span><p class="subtle">No telemetry. No cloud. Your evidence stays here.</p></div></header>
+<noscript>This interactive report requires JavaScript. Use the pipeline JSON or Markdown exports for a script-free report.</noscript>
+<section class="metrics" aria-label="Scan summary">
+<div class="card"><div class="label">Findings in report</div><div class="value" id="count">—</div><div class="subtle">Scope: supplied pipeline results</div></div>
+<div class="card"><div class="label">Known exploited</div><div class="value" id="kev">—</div><div class="subtle">Positive KEV signals only</div></div>
+<div class="card"><div class="label">Import evidence</div><div class="value" id="reachable">—</div><div class="subtle">Not proof of exploitability</div></div>
+<div class="card"><div class="label">Projected reduction</div><div class="value"><span id="reduction">0</span><small>% of points</small></div><div class="subtle" id="selected-count">No actions selected</div></div>
+</section>
+<div class="layout">
+<section class="panel"><div class="section-head"><h2>01 / Remediation simulator</h2><span class="badge">WHAT IF?</span></div><p>Choose package review tasks. See which combination addresses the most ranked exposure.</p>
+<div class="meter" role="progressbar" aria-label="Projected priority-point reduction" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="meter"><div id="bar" style="width:0%"></div></div>
+<div class="section-head subtle" aria-live="polite"><span id="projection"></span><span id="coverage"></span></div>
+<div class="actions"><button id="top-three">Select top 3 fixes</button><button id="reset">Reset</button><button class="primary" id="export">Export plan ↓</button></div>
+<div class="scroll" id="fixes"></div>
+<div class="notice">Simulation only: assumes every selected fix requirement is satisfied and validated by a rescan. Priority points are a ranking heuristic, not breach probability. Findings without a supplied fix stay in the residual. No files are changed.</div></section>
+<section class="panel"><div class="section-head"><h2>02 / Evidence inspector</h2><span class="badge">EXPLAINABLE</span></div><p>Select a finding below to inspect its signals and uncertainty.</p><div id="detail"></div></section>
+</div>
+<section class="panel wide"><div class="section-head"><h2>03 / Exposure inventory</h2><span class="subtle" id="visible-count"></span></div>
+<div class="toolbar"><input id="search" type="search" aria-label="Search findings" placeholder="Search CVE, package, artifact…"><select id="filter" aria-label="Filter findings"><option value="all">All evidence</option><option value="kev">Known exploited</option><option value="reachable">Import observed</option><option value="unknown">Reachability unknown</option><option value="unfixed">No supplied fix</option></select></div>
+<div class="table-wrap"><table><thead><tr><th>Severity</th><th>Finding / inspect</th><th>Package</th><th>Priority</th><th>Plan state</th></tr></thead><tbody id="rows"></tbody></table></div><div class="empty" id="empty" hidden>No findings match this view.</div></section>
+<footer>Void / Security Decision Lab · Missing signals are not evidence of safety. Static analysis can miss dynamic imports. Report may contain sensitive artifact paths; share deliberately.</footer>
+</main>
+<script type="application/json" id="report-data">{"schema_version": 1, "findings": [{"cve_id": "CVE-2018-20225", "package": "pip", "version": "9.0.1", "severity": "CRITICAL", "cvss": 9.8, "fixed_version": "19.2", "target": "testproject/requirements.txt", "title": "pip: arbitrary code execution via package URL", "epss": null, "kev_listed": false, "known_ransomware": false, "kev_due_date": null, "priority_score": 3.92, "reachable": null, "exposure": null, "exploit_path": [], "explanation": null, "suggested_fix": null, "confidence": null, "grounded": null, "extra": {}, "weight": 3.92, "id": 0, "action_id": "12780492ae88a52b084f"}, {"cve_id": "CVE-2020-14343", "package": "pyyaml", "version": "5.1", "severity": "CRITICAL", "cvss": 9.8, "fixed_version": "5.4", "target": "testproject/requirements.txt", "title": "PyYAML: arbitrary code execution via untrusted YAML", "epss": null, "kev_listed": false, "known_ransomware": false, "kev_due_date": null, "priority_score": 3.92, "reachable": null, "exposure": null, "exploit_path": [], "explanation": null, "suggested_fix": null, "confidence": null, "grounded": null, "extra": {}, "weight": 3.92, "id": 1, "action_id": "a5a556e3204bd7b3fc92"}, {"cve_id": "CVE-2021-33503", "package": "urllib3", "version": "1.24.1", "severity": "HIGH", "cvss": 7.5, "fixed_version": "1.26.5", "target": "testproject/requirements.txt", "title": "urllib3: ReDoS in the authority component of a URL", "epss": null, "kev_listed": false, "known_ransomware": false, "kev_due_date": null, "priority_score": 3.0, "reachable": null, "exposure": null, "exploit_path": [], "explanation": null, "suggested_fix": null, "confidence": null, "grounded": null, "extra": {}, "weight": 3.0, "id": 2, "action_id": "d5f3d96aea4871850030"}, {"cve_id": "CVE-2023-25577", "package": "werkzeug", "version": "0.16.0", "severity": "HIGH", "cvss": 7.5, "fixed_version": "2.2.3", "target": "testproject/requirements.txt", "title": "Werkzeug: high resource consumption when parsing multipart forms", "epss": null, "kev_listed": false, "known_ransomware": false, "kev_due_date": null, "priority_score": 3.0, "reachable": null, "exposure": null, "exploit_path": [], "explanation": null, "suggested_fix": null, "confidence": null, "grounded": null, "extra": {}, "weight": 3.0, "id": 3, "action_id": "fbdabf4e1e4f96548cc7"}, {"cve_id": "CVE-2023-32681", "package": "requests", "version": "2.6.0", "severity": "MEDIUM", "cvss": 6.1, "fixed_version": "2.31.0", "target": "testproject/requirements.txt", "title": "requests: unintended leak of Proxy-Authorization header", "epss": null, "kev_listed": false, "known_ransomware": false, "kev_due_date": null, "priority_score": 2.44, "reachable": null, "exposure": null, "exploit_path": [], "explanation": null, "suggested_fix": null, "confidence": null, "grounded": null, "extra": {}, "weight": 2.44, "id": 4, "action_id": "a524699100cb26c62f94"}], "actions": [{"id": "12780492ae88a52b084f", "target": "testproject/requirements.txt", "package": "pip", "version": "9.0.1", "finding_ids": [0], "fixable_ids": [0], "requirements": ["19.2"], "weight": 3.92}, {"id": "a5a556e3204bd7b3fc92", "target": "testproject/requirements.txt", "package": "pyyaml", "version": "5.1", "finding_ids": [1], "fixable_ids": [1], "requirements": ["5.4"], "weight": 3.92}, {"id": "d5f3d96aea4871850030", "target": "testproject/requirements.txt", "package": "urllib3", "version": "1.24.1", "finding_ids": [2], "fixable_ids": [2], "requirements": ["1.26.5"], "weight": 3.0}, {"id": "fbdabf4e1e4f96548cc7", "target": "testproject/requirements.txt", "package": "werkzeug", "version": "0.16.0", "finding_ids": [3], "fixable_ids": [3], "requirements": ["2.2.3"], "weight": 3.0}, {"id": "a524699100cb26c62f94", "target": "testproject/requirements.txt", "package": "requests", "version": "2.6.0", "finding_ids": [4], "fixable_ids": [4], "requirements": ["2.31.0"], "weight": 2.44}], "total_weight": 16.28, "unscored": 0}</script>
+<script>
+'use strict';
+const report = JSON.parse(document.getElementById('report-data').textContent);
+const selected = new Set();
+let focused = report.findings.length ? report.findings[0].id : null;
+const $ = id => document.getElementById(id);
+const number = n => n.toLocaleString(undefined,{maximumFractionDigits:2});
+function element(tag,text,cls){const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(cls)el.className=cls;return el;}
+function coveredIds(){return new Set(report.actions.filter(a=>selected.has(a.id)).flatMap(a=>a.fixable_ids));}
+function renderFixes(){
+  $('fixes').replaceChildren();
+  report.actions.forEach(a=>{
+    const wrap=element('div',undefined,'fix');const input=element('input');input.type='checkbox';input.id='fix-'+a.id;input.checked=selected.has(a.id);input.disabled=!a.fixable_ids.length;
+    input.addEventListener('change',()=>{if(input.checked)selected.add(a.id);else selected.delete(a.id);update();});
+    const label=element('label');label.htmlFor=input.id;label.append(element('strong',a.package+' @ '+a.version),element('div',a.target||'Artifact not supplied','subtle'),element('div',a.fixable_ids.length+' / '+a.finding_ids.length+' findings have a supplied fix','subtle'),element('div',a.requirements.length?'Review fix requirements: '+a.requirements.join(' · '):'No fix supplied — investigate mitigation','subtle'));
+    wrap.append(input,label,element('span',number(a.weight)+' pts','points'));$('fixes').append(wrap);
+  });
+  if(!report.actions.length)$('fixes').append(element('div','No remediation tasks in this report.','empty'));
+}
+function inspect(id){
+  focused=id;const f=report.findings.find(r=>r.id===id);const box=$('detail');box.replaceChildren();
+  if(!f){box.append(element('div','No findings to inspect.','empty'));return;}
+  const title=element('h3',f.cve_id+' / '+f.package);title.id='detail-title';box.append(title,element('div',(f.target||'Artifact unknown')+' · installed '+f.version,'subtle'));
+  const signals=element('div',undefined,'evidence');
+  const facts=[['CVSS',f.cvss==null?'Not supplied':String(f.cvss)],['EPSS',f.epss==null?'Unknown / not enriched':number(f.epss*100)+'%'],['Known exploited',f.kev_listed?'KEV listed':'Not flagged / may be unenriched'],['Reachability',f.reachable===true?'Import / symbol observed':f.reachable===false?'Not observed by static analysis':'Unknown / not analyzed']];
+  facts.forEach(([name,value])=>{const item=element('div',undefined,'signal');item.append(element('span',name,'label'),element('strong',value));signals.append(item);});box.append(signals);
+  box.append(element('div','FIX REQUIREMENT','label'),element('p',f.fixed_version||'No fixed version supplied. Investigate mitigations.','detail-copy'));
+  if(f.explanation){box.append(element('div','GENERATED EXPLANATION · VERIFY BEFORE ACTING','label'),element('p',f.explanation,'detail-copy'));}
+  if(f.suggested_fix)box.append(element('p',f.suggested_fix,'detail-copy'));
+  box.append(element('div','A supplied fix is not a compatibility guarantee. Test the chosen release and rescan before marking the finding resolved.','notice'));
+}
+function renderRows(){
+ const query=$('search').value.toLowerCase();const filter=$('filter').value;const covered=coveredIds();
+ const rows=report.findings.filter(f=>[f.cve_id,f.package,f.target||'',f.version].join(' ').toLowerCase().includes(query)).filter(f=>filter==='all'||filter==='kev'&&f.kev_listed||filter==='reachable'&&f.reachable===true||filter==='unknown'&&f.reachable==null||filter==='unfixed'&&!(f.fixed_version||'').trim());
+ $('rows').replaceChildren();
+ rows.forEach(f=>{const row=element('tr');if(f.id===focused)row.className='selected';const sev=element('td',f.severity||'UNKNOWN','severity');if(['CRITICAL','HIGH','MEDIUM','LOW'].includes(f.severity))sev.classList.add(f.severity);const cell=element('td');const button=element('button',f.cve_id);button.setAttribute('aria-label','Inspect '+f.cve_id+' in '+f.package);button.addEventListener('click',()=>{inspect(f.id);renderRows();});cell.append(button);row.append(sev,cell,element('td',f.package+' @ '+f.version),element('td',f.priority_score==null?'Unscored':number(f.weight)),element('td',covered.has(f.id)?'Projected addressed':'Residual'));$('rows').append(row);});
+ $('visible-count').textContent=rows.length+' / '+report.findings.length+' shown';$('empty').hidden=rows.length>0;
+}
+function update(){
+ const covered=coveredIds();const removed=report.findings.filter(f=>covered.has(f.id)).reduce((sum,f)=>sum+f.weight,0);const pct=report.total_weight?Math.min(100,removed/report.total_weight*100):0;
+ const keepFocus=document.activeElement&&document.activeElement.id;
+ $('reduction').textContent=number(pct);$('bar').style.width=pct+'%';$('meter').setAttribute('aria-valuenow',pct.toFixed(2));$('selected-count').textContent=selected.size+' package review tasks selected';$('projection').textContent=number(Math.max(0,report.total_weight-removed))+' / '+number(report.total_weight)+' priority points remain';$('coverage').textContent=covered.size+' / '+report.findings.length+' findings projected addressed';renderFixes();renderRows();
+ if(keepFocus){const restored=document.getElementById(keepFocus);if(restored&&typeof restored.focus==='function')restored.focus();}
+}
+$('count').textContent=report.findings.length;$('kev').textContent=report.findings.filter(f=>f.kev_listed).length;$('reachable').textContent=report.findings.filter(f=>f.reachable===true).length;
+if(report.unscored)$('projection').parentElement.after(element('p',report.unscored+' findings are unscored and contribute no priority points.','notice'));
+$('top-three').addEventListener('click',()=>{selected.clear();report.actions.filter(a=>a.fixable_ids.length).slice(0,3).forEach(a=>selected.add(a.id));update();});
+$('reset').addEventListener('click',()=>{selected.clear();update();});
+$('search').addEventListener('input',renderRows);$('filter').addEventListener('change',renderRows);
+$('export').addEventListener('click',()=>{
+ const plan={schema_version:1,kind:'unverified-remediation-simulation',assumption:'Satisfy every listed fix requirement, test compatibility, and rescan. No changes have been applied.',actions:report.actions.filter(a=>selected.has(a.id)),findings:report.findings.filter(f=>covered.has(f.id))};
+ const url=URL.createObjectURL(new Blob([JSON.stringify(plan,null,2)],{type:'application/json'}));const link=element('a');link.href=url;link.download='remediation-plan.json';document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+});
+inspect(focused);update();
+</script>
+</body>
+</html>

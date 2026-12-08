@@ -1,4 +1,4 @@
-"""Local web interface for devsecops-chain.
+"""Local web interface for Void.
 
 A tiny, dependency-free HTTP server that puts the same pipeline the CLI and CI
 use behind a browser UI:
@@ -12,9 +12,10 @@ Security posture for a localhost tool:
   * every /api/* call needs a per-process bearer token embedded in the page
   * browsers get a strict CSP and no-store caching
 
-The UI can run a fully offline demo from the shipped Trivy fixture, or perform a
-live scan of any folder. Scans run in a background thread; the page polls
-/api/state for stage progress and results.
+The UI can run a fully offline demo from the shipped Trivy fixture, perform a
+live scan of any folder, or shallow-clone a GitHub repository into a temporary
+read-only checkout. Scans run in a background thread; the page polls /api/state
+for stage progress and results.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ import re
 import secrets
 import string
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -43,11 +45,13 @@ sys.path.insert(0, str(ROOT))
 
 from common.finding import Finding
 from diagnostics.doctor import environment_report
+from explanation.assistant import answer_question
 from explanation.explainer import (
     DEFAULT_OLLAMA_MODEL, LLMUnavailable, check_ollama, ollama_host,
 )
-from pipeline import PipelineOptions, scan_and_run, _render_markdown
+from pipeline import PipelineOptions, scan_and_run, _render_markdown, _make_llm
 from remediation.planner import RemediationPlan, build_plan, render_markdown
+from scanner.github import RepositoryError, clone_repository, normalize_github_repository
 from scanner.run_trivy import TrivyError
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -95,6 +99,9 @@ class ScanJob:
     plan: Optional[RemediationPlan] = None
     plan_error: Optional[str] = None
     finished_at: Optional[float] = None
+    llm: str = "stub"
+    ollama_model: str = DEFAULT_OLLAMA_MODEL
+    repository: Optional[str] = None
 
     def public(self) -> dict:
         elapsed = (self.finished_at or time.monotonic()) - self.started_at
@@ -106,6 +113,8 @@ class ScanJob:
             "stages": self.stages,
             "target": self.target,
             "mode": self.mode,
+            "repository": self.repository,
+            "read_only": self.mode == "github",
             "elapsed": round(elapsed, 1),
             "error": self.error,
             "gate": self.gate,
@@ -134,6 +143,7 @@ class AppState:
     def __init__(self, idle_timeout: float = IDLE_TIMEOUT,
                  history_path: Optional[Path] = None):
         self.token = secrets.token_urlsafe(24)
+        self.session_id = secrets.token_urlsafe(18)
         self.lock = threading.RLock()
         self.job: Optional[ScanJob] = None
         self._next_id = 1
@@ -144,14 +154,15 @@ class AppState:
     def touch(self) -> None:
         self.last_request = time.monotonic()
 
-    def try_new_job(self, target: str, mode: str) -> Optional[ScanJob]:
+    def try_new_job(self, target: str, mode: str,
+                    repository: Optional[str] = None) -> Optional[ScanJob]:
         """Atomically start a job; None when a scan is already running."""
         with self.lock:
             if self.job and self.job.status == "running":
                 return None
             job = ScanJob(
                 id=self._next_id, target=target, mode=mode,
-                started_at=time.monotonic(),
+                started_at=time.monotonic(), repository=repository,
             )
             self._next_id += 1
             self.job = job
@@ -167,6 +178,7 @@ class AppState:
         return {
             "app": APP_ID,
             "version": VERSION,
+            "session_id": self.session_id,
             "job": job,
             "policy_available": PROJECT_POLICY.exists(),
             "view_limit": VIEW_LIMIT,
@@ -291,12 +303,26 @@ def _run_job(
             job.stage = message
             job.stages.append(message)
 
+    temporary: Optional[tempfile.TemporaryDirectory] = None
     try:
-        findings = scan_and_run(job.target, opts, from_json=from_json, progress=progress)
+        scan_target = job.target
+        if job.mode == "github":
+            temporary = tempfile.TemporaryDirectory(prefix="void-repo-")
+            checkout = Path(temporary.name) / "repository"
+            progress("Cloning GitHub repository (shallow)")
+            clone_repository(job.repository or job.target, checkout)
+            scan_target = str(checkout)
+            opts.code_root = checkout
+            progress("GitHub repository ready")
+        findings = scan_and_run(scan_target, opts, from_json=from_json, progress=progress)
         with state.lock:
             job.findings = findings
             job.stage = "Planning remediation"
-        plan, plan_error = _plan_remediation(findings, opts.code_root)
+        plan, plan_error = _plan_remediation(
+            findings, None if job.mode == "github" else opts.code_root
+        )
+        if job.mode == "github":
+            plan_error = "GitHub scans are read-only; clone locally to plan edits"
         with state.lock:
             job.plan = plan
             job.plan_error = plan_error
@@ -321,6 +347,12 @@ def _run_job(
             job.status = "done"
             job.stage = f"Complete — {len(findings)} finding(s)"
             job.finished_at = time.monotonic()
+    except RepositoryError as exc:
+        with state.lock:
+            job.status = "error"
+            job.error = str(exc)
+            job.stage = "Repository clone failed"
+            job.finished_at = time.monotonic()
     except TrivyError as exc:
         with state.lock:
             job.status = "error"
@@ -334,6 +366,12 @@ def _run_job(
             job.error = f"{type(exc).__name__}: {exc}"
             job.stage = "Scan failed"
             job.finished_at = time.monotonic()
+    finally:
+        if temporary is not None:
+            try:
+                temporary.cleanup()
+            except OSError:
+                pass
 
 
 def _watchdog(state: AppState, server: _Server) -> None:
@@ -388,6 +426,8 @@ def make_handler(state: AppState):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
+            if self.close_connection:
+                self.send_header("Connection", "close")
             for key, value in (headers or {}).items():
                 self.send_header(key, value)
             self.end_headers()
@@ -408,12 +448,14 @@ def make_handler(state: AppState):
                 return False
             return True
 
-        def _authorized(self) -> bool:
+        def _authorized(self, close_on_failure=False) -> bool:
             supplied = (self.headers.get("X-Scan-Token") or "").encode(
                 "utf-8", "replace"
             )
             if secrets.compare_digest(supplied, state.token.encode("utf-8")):
                 return True
+            if close_on_failure:
+                self.close_connection = True
             self._error(401, "missing or invalid scan token")
             return False
 
@@ -454,6 +496,11 @@ def make_handler(state: AppState):
                     return
                 return self._json(200, state.payload())
 
+            if path == "/api/remediation":
+                if not self._authorized():
+                    return
+                return self._remediation()
+
             if path == "/api/doctor":
                 if not self._authorized():
                     return
@@ -480,11 +527,13 @@ def make_handler(state: AppState):
             if not self._guard():
                 return
             path = urlparse(self.path).path
-            if not self._authorized():
+            if not self._authorized(close_on_failure=True):
                 return
 
             if path == "/api/scan":
                 return self._start_scan()
+            if path == "/api/assistant":
+                return self._assistant()
             if path == "/api/shutdown":
                 self._json(200, {"ok": True})
                 threading.Thread(
@@ -523,23 +572,40 @@ def make_handler(state: AppState):
             demo = bool(payload.get("demo"))
             offline = bool(payload.get("offline"))
             reachability = bool(payload.get("reachability", True))
+            symbol_level = bool(payload.get("symbol_level", False))
             evaluate_policy = bool(payload.get("policy", True))
             llm = str(payload.get("llm") or "stub")
             if llm not in {"stub", "ollama", "openai"}:
                 return self._error(400, "llm must be stub, ollama, or openai")
 
-            if demo:
+            repository_raw = payload.get("repository")
+            repository = None
+            if not demo and payload.get("path") not in (None, "") and repository_raw not in (None, ""):
+                return self._error(400, "choose either a project folder or a GitHub repository")
+            if demo and repository_raw not in (None, ""):
+                return self._error(400, "choose either demo mode or a GitHub repository")
+            if repository_raw not in (None, ""):
+                try:
+                    repository = normalize_github_repository(repository_raw)
+                except ValueError as exc:
+                    return self._error(400, str(exc))
+                target = repository
+                from_json = None
+                mode = "github"
+            elif demo:
                 if not DEMO_FIXTURE.exists():
                     return self._error(500, "demo fixture is missing")
                 target = str(DEMO_ROOT)
                 from_json: Optional[str] = str(DEMO_FIXTURE)
                 offline = True
+                mode = "demo"
             else:
                 try:
                     target = str(_resolve_target(payload.get("path")))
                 except ValueError as exc:
                     return self._error(400, str(exc))
                 from_json = None
+                mode = "live"
 
             ollama_model = (
                 str(payload.get("ollama_model") or "").strip()
@@ -569,19 +635,73 @@ def make_handler(state: AppState):
                 llm=llm,
                 ollama_model=ollama_model,
                 top=None,
-                code_root=Path(target),
+                code_root=None if mode == "github" else Path(target),
+                symbol_level=symbol_level,
             )
             job = state.try_new_job(
-                target=target, mode="demo" if demo else "live"
+                target=target, mode=mode, repository=repository,
             )
             if job is None:
                 return self._error(409, "a scan is already running")
+            job.llm = llm
+            job.ollama_model = ollama_model
             threading.Thread(
                 target=_run_job,
                 args=(state, job, opts, from_json, evaluate_policy),
                 daemon=True,
             ).start()
             self._json(202, {"job_id": job.id, "mode": job.mode, "target": job.target})
+
+        def _remediation(self) -> None:
+            with state.lock:
+                job = state.job
+            if job is None or job.status != "done":
+                return self._error(409, "no completed scan to remediate")
+            if job.mode == "github":
+                return self._error(
+                    409,
+                    "GitHub repository scans are read-only; clone the repository locally to apply fixes",
+                )
+            if job.plan is None:
+                return self._error(409, job.plan_error or "no remediation plan")
+            payload = job.plan.to_dict(include_edits=True)
+            payload.update({
+                "job_id": job.id,
+                "session_id": state.session_id,
+                "target_root": str(Path(job.target).resolve()),
+                "patch": job.plan.patch,
+                "has_patch": bool(job.plan.patch),
+            })
+            return self._json(200, payload)
+
+        def _assistant(self) -> None:
+            try:
+                payload = self._read_json()
+            except ValueError as exc:
+                return self._error(400, str(exc))
+            with state.lock:
+                job = state.job
+                session_id = state.session_id
+                if job is None or job.status != "done":
+                    return self._error(409, "no completed scan to ask about")
+                findings = list(job.findings)
+                plan = job.plan
+                job_id = job.id
+                llm_name = job.llm
+                ollama_model = job.ollama_model
+            try:
+                llm = _make_llm(PipelineOptions(llm=llm_name, ollama_model=ollama_model))
+                response = answer_question(
+                    findings, payload, plan=plan, llm=llm,
+                    session_id=session_id, job_id=job_id, provider_name=llm_name,
+                )
+            except ValueError as exc:
+                return self._error(400, str(exc))
+            with state.lock:
+                if state.job is not job or state.session_id != session_id:
+                    return self._error(409, "the scan changed while the assistant was answering")
+            response.update({"job_id": job_id, "session_id": session_id})
+            return self._json(200, response)
 
         def _export(self, fmt: str) -> None:
             with state.lock:
@@ -609,6 +729,11 @@ def make_handler(state: AppState):
                     return self._error(409, "this scan has no policy report")
                 body = json.dumps(job.gate, indent=2).encode("utf-8")
                 content_type, filename = "application/json; charset=utf-8", "policy-gate.json"
+            elif fmt in ("remediation", "patch") and job.mode == "github":
+                return self._error(
+                    409,
+                    "GitHub repository scans are read-only; clone the repository locally to apply fixes",
+                )
             elif fmt == "remediation":
                 if job.plan is None:
                     return self._error(409, job.plan_error or "no remediation plan")
@@ -654,7 +779,7 @@ def create_server(port: int = 8765, state: Optional[AppState] = None,
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Run the DevSecOps Chain web UI.")
+    parser = argparse.ArgumentParser(description="Run the Void web UI.")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument(
@@ -665,7 +790,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if existing_instance(args.port):
         url = f"http://127.0.0.1:{args.port}/"
-        print(f"DevSecOps Chain is already running: {url}")
+        print(f"Void is already running: {url}")
         if not args.no_browser:
             webbrowser.open(url)
         return 0
